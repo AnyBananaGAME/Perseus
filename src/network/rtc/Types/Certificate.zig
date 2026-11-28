@@ -3,6 +3,7 @@ const EcdsaP256 = std.crypto.sign.ecdsa.EcdsaP256Sha256;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Asn1 = std.crypto.codecs.asn1;
 
+const Ecdsa = @import("../Ecdsa.zig");
 const sequenceTag = Asn1.Tag.universal(.sequence, true);
 const Utf8String = Asn1.Opaque(Asn1.Tag.universal(.string_utf8, false));
 const UtcTime = Asn1.Opaque(Asn1.Tag.universal(.utc_time, false));
@@ -129,11 +130,7 @@ pub const Certificate = struct {
         digest: [Sha256.digest_length]u8,
         output: *[EcdsaP256.Signature.der_encoded_length_max]u8,
     ) ![]u8 {
-        var noise: [EcdsaP256.noise_length]u8 = undefined;
-        try io.randomSecure(&noise);
-
-        const signature = try self.keyPair.signPrehashed(digest, noise);
-        return signature.toDer(output);
+        return Ecdsa.signDer(EcdsaP256, io, self.keyPair, digest, output);
     }
 
     pub fn parseFingerprint(text: []const u8) ![Sha256.digest_length]u8 {

@@ -1,6 +1,4 @@
 const std = @import("std");
-const X25519 = std.crypto.dh.X25519;
-const P256 = std.crypto.ecc.P256;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Sha384 = std.crypto.hash.sha2.Sha384;
 const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
@@ -12,6 +10,8 @@ const ServerHelloPacket = @import("./packets/ServerHelloPacket.zig").ServerHello
 pub const NamedCurve = @import("./enums/NamedCurve.zig").NamedCurve;
 pub const DtlsState = @import("./enums/DtlsState.zig").DtlsState;
 
+const Ecdhe = @import("./Types/Ecdhe.zig").Ecdhe;
+const Transcript = @import("./Types/Transcript.zig").Transcript;
 const Record = @import("./Record.zig");
 const Certificate = @import("./Types/Certificate.zig").Certificate;
 const PeerPublicKey = @import("./Types/PeerPublicKey.zig").PeerPublicKey;
@@ -52,9 +52,7 @@ pub const Dtls = struct {
     cookieLen: u8 = 0,
 
     // Ephemeral ECDHE secret (zeroed after key derivation).
-    ecdheSecret: [32]u8 = @splat(0),
-    ecdhePubBuf: [65]u8 = @splat(0),
-    ecdhePubLen: u8 = 0,
+    ecdhe: Ecdhe = .{},
     peerEcdhePubBuf: [65]u8 = @splat(0),
     peerEcdhePubLen: u8 = 0,
 
@@ -74,8 +72,7 @@ pub const Dtls = struct {
     // Handshake sequencing & streaming transcript hashes.
     nextSendMsgSeq: u16 = 0,
     nextRecvMsgSeq: u16 = 0,
-    sha256Transcript: Sha256 = Sha256.init(.{}),
-    sha384Transcript: Sha384 = Sha384.init(.{}),
+    transcript: Transcript = .{},
 
     // Server/client handshake step tracking.
     sentServerHello: bool = false,
@@ -118,7 +115,7 @@ pub const Dtls = struct {
     }
 
     pub fn deinit(self: *Dtls) void {
-        std.crypto.secureZero(u8, &self.ecdheSecret);
+        self.ecdhe.deinit();
         std.crypto.secureZero(u8, &self.masterSecret);
         std.crypto.secureZero(u8, &self.cookieSecret);
         self.readCipher.deinit();
@@ -140,7 +137,7 @@ pub const Dtls = struct {
         if (self.role != .Client or self.state != .New) return;
         try io.randomSecure(&self.clientRandom);
         self.state = .Handshaking;
-        self.resetTranscript();
+        self.transcript = .{};
         try self.sendClientHello(nowNs, sendFn, sendCtx);
     }
 
@@ -454,11 +451,11 @@ pub const Dtls = struct {
                 self.nextRecvMsgSeq = msgSeq + 1;
                 self.nextSendMsgSeq = msgSeq;
 
-                self.resetTranscript();
+                self.transcript = .{};
                 self.updateTranscript(.ClientHello, msgSeq, body);
 
                 try io.randomSecure(&self.serverRandom);
-                try self.generateEcdhe(io);
+                self.ecdhe = try Ecdhe.generate(io, self.curve);
 
                 self.flight.clear();
                 try self.queueServerFlight(io);
@@ -506,7 +503,7 @@ pub const Dtls = struct {
                 if (body.len != 12) return error.InvalidFinished;
 
                 var expectedVerify: [12]u8 = undefined;
-                self.computeVerifyData("client finished", &expectedVerify);
+                self.transcript.finished(self.suite, &self.masterSecret, "client finished", &expectedVerify);
                 if (!std.crypto.timing_safe.eql([12]u8, expectedVerify, body[0..12].*))
                     return error.FinishedVerifyFailed;
 
@@ -518,7 +515,7 @@ pub const Dtls = struct {
                 try self.flight.push(.ChangeCipherSpec, 0, &ccsByte);
 
                 var serverVerify: [12]u8 = undefined;
-                self.computeVerifyData("server finished", &serverVerify);
+                self.transcript.finished(self.suite, &self.masterSecret, "server finished", &serverVerify);
 
                 var finBuf: [24]u8 = undefined;
                 const finMsg = buildHandshakeMessage(.Finished, self.nextSendMsgSeq, &serverVerify, &finBuf);
@@ -558,7 +555,7 @@ pub const Dtls = struct {
                 @memcpy(self.cookieBuf[0..cookieLen], body[3..][0..cookieLen]);
                 self.cookieLen = cookieLen;
                 self.nextRecvMsgSeq = msgSeq + 1;
-                self.resetTranscript();
+                self.transcript = .{};
 
                 try self.sendClientHello(nowNs, sendFn, sendCtx);
             },
@@ -643,7 +640,7 @@ pub const Dtls = struct {
                 self.nextRecvMsgSeq = msgSeq + 1;
                 self.updateTranscript(.ServerHelloDone, msgSeq, body);
 
-                try self.generateEcdhe(io);
+                self.ecdhe = try Ecdhe.generate(io, self.curve);
                 self.flight.clear();
 
                 if (self.serverRequestedCert) {
@@ -651,14 +648,14 @@ pub const Dtls = struct {
                 }
 
                 var ckeBody: [66]u8 = undefined;
-                ckeBody[0] = self.ecdhePubLen;
-                @memcpy(ckeBody[1..][0..self.ecdhePubLen], self.ecdhePubBuf[0..self.ecdhePubLen]);
-                try self.queueHandshake(.ClientKeyExchange, ckeBody[0 .. 1 + self.ecdhePubLen]);
+                ckeBody[0] = self.ecdhe.pubLen;
+                @memcpy(ckeBody[1..][0..self.ecdhe.pubLen], self.ecdhe.publicKey());
+                try self.queueHandshake(.ClientKeyExchange, ckeBody[0 .. 1 + self.ecdhe.pubLen]);
 
                 try self.deriveKeys();
 
                 if (self.serverRequestedCert) {
-                    var hashCopy = self.sha256Transcript;
+                    var hashCopy = self.transcript.sha256;
                     var digest: [32]u8 = undefined;
                     hashCopy.final(&digest);
 
@@ -677,7 +674,7 @@ pub const Dtls = struct {
                 try self.flight.push(.ChangeCipherSpec, 0, &ccsByte);
 
                 var clientVerify: [12]u8 = undefined;
-                self.computeVerifyData("client finished", &clientVerify);
+                self.transcript.finished(self.suite, &self.masterSecret, "client finished", &clientVerify);
 
                 var finBuf: [24]u8 = undefined;
                 const finMsg = buildHandshakeMessage(.Finished, self.nextSendMsgSeq, &clientVerify, &finBuf);
@@ -694,7 +691,7 @@ pub const Dtls = struct {
                 if (body.len != 12) return error.InvalidFinished;
 
                 var expectedVerify: [12]u8 = undefined;
-                self.computeVerifyData("server finished", &expectedVerify);
+                self.transcript.finished(self.suite, &self.masterSecret, "server finished", &expectedVerify);
                 if (!std.crypto.timing_safe.eql([12]u8, expectedVerify, body[0..12].*))
                     return error.FinishedVerifyFailed;
 
@@ -728,9 +725,9 @@ pub const Dtls = struct {
         var skeBody: [160]u8 = undefined;
         skeBody[0] = 3;
         std.mem.writeInt(u16, skeBody[1..3], @backingInt(self.curve), .big);
-        skeBody[3] = self.ecdhePubLen;
-        @memcpy(skeBody[4..][0..self.ecdhePubLen], self.ecdhePubBuf[0..self.ecdhePubLen]);
-        const paramsLen = 4 + @as(usize, self.ecdhePubLen);
+        skeBody[3] = self.ecdhe.pubLen;
+        @memcpy(skeBody[4..][0..self.ecdhe.pubLen], self.ecdhe.publicKey());
+        const paramsLen = 4 + @as(usize, self.ecdhe.pubLen);
 
         var sigHash = Sha256.init(.{});
         sigHash.update(&self.clientRandom);
@@ -872,71 +869,22 @@ pub const Dtls = struct {
         const key = self.peerPublicKey orelse return error.InvalidPeerCertificate;
 
         switch (hashAlg) {
-            4 => try key.verify(hashAlg, sigAlg, &self.sha256Transcript.peek(), sigDer),
-            5 => try key.verify(hashAlg, sigAlg, &self.sha384Transcript.peek(), sigDer),
+            4 => try key.verify(hashAlg, sigAlg, &self.transcript.sha256.peek(), sigDer),
+            5 => try key.verify(hashAlg, sigAlg, &self.transcript.sha384.peek(), sigDer),
             else => return error.UnsupportedSignatureAlgorithm,
         }
     }
 
-    fn generateEcdhe(self: *Dtls, io: std.Io) !void {
-        switch (self.curve) {
-            .X25519 => {
-                const kp = X25519.KeyPair.generate(io);
-                self.ecdheSecret = kp.secret_key;
-                @memcpy(self.ecdhePubBuf[0..32], &kp.public_key);
-                self.ecdhePubLen = 32;
-            },
-            .Secp256r1 => {
-                const secret = P256.scalar.random(io, .little);
-                const pubPoint = P256.basePoint.mul(secret, .little) catch {
-                    return error.EcdheGenerationFailed;
-                };
-                self.ecdheSecret = secret;
-                self.ecdhePubBuf = pubPoint.toUncompressedSec1();
-                self.ecdhePubLen = 65;
-            },
-        }
-    }
-
     fn deriveKeys(self: *Dtls) !void {
-        var preMaster: [32]u8 = undefined;
+        if (self.curve == .Secp256r1 and self.peerEcdhePubLen != 65) return error.InvalidPeerKeyExchange;
+        var preMaster = try self.ecdhe.shared(self.peerEcdhePubBuf[0..self.peerEcdhePubLen]);
         defer std.crypto.secureZero(u8, &preMaster);
-
-        switch (self.curve) {
-            .X25519 => {
-                if (self.peerEcdhePubLen != 32) return error.InvalidPeerKeyExchange;
-                preMaster = X25519.scalarmult(
-                    self.ecdheSecret,
-                    self.peerEcdhePubBuf[0..32].*,
-                ) catch {
-                    return error.EcdheSharedSecretFailed;
-                };
-            },
-            .Secp256r1 => {
-                if (self.peerEcdhePubLen != 65) return error.InvalidPeerKeyExchange;
-                const peerPoint = P256.fromSec1(self.peerEcdhePubBuf[0..65]) catch {
-                    return error.InvalidPeerKeyExchange;
-                };
-                const shared = peerPoint.mul(self.ecdheSecret, .little) catch {
-                    return error.EcdheSharedSecretFailed;
-                };
-                preMaster = shared.affineCoordinates().x.toBytes(.big);
-            },
-        }
-        std.crypto.secureZero(u8, &self.ecdheSecret);
+        self.ecdhe.deinit();
 
         if (self.extendedMasterSecret) {
-            if (self.suite.usesSha384()) {
-                var copy384 = self.sha384Transcript;
-                var sessionHash: [48]u8 = undefined;
-                copy384.final(&sessionHash);
-                self.masterSecret = Record.deriveExtendedMasterSecret(self.suite, &preMaster, &sessionHash);
-            } else {
-                var copy256 = self.sha256Transcript;
-                var sessionHash: [32]u8 = undefined;
-                copy256.final(&sessionHash);
-                self.masterSecret = Record.deriveExtendedMasterSecret(self.suite, &preMaster, &sessionHash);
-            }
+            var buffer: [Sha384.digest_length]u8 = undefined;
+            const digest = self.transcript.digest(self.suite, &buffer);
+            self.masterSecret = Record.deriveExtendedMasterSecret(self.suite, &preMaster, digest);
         } else {
             self.masterSecret = Record.deriveMasterSecret(
                 self.suite,
@@ -961,20 +909,6 @@ pub const Dtls = struct {
         } else {
             self.readCipher = keys.serverWrite;
             self.writeCipher = keys.clientWrite;
-        }
-    }
-
-    fn computeVerifyData(self: *const Dtls, label: []const u8, output: *[12]u8) void {
-        if (self.suite.usesSha384()) {
-            var copy384 = self.sha384Transcript;
-            var digest: [48]u8 = undefined;
-            copy384.final(&digest);
-            Record.prf(self.suite, &self.masterSecret, label, &digest, output);
-        } else {
-            var copy256 = self.sha256Transcript;
-            var digest: [32]u8 = undefined;
-            copy256.final(&digest);
-            Record.prf(self.suite, &self.masterSecret, label, &digest, output);
         }
     }
 
@@ -1033,11 +967,6 @@ pub const Dtls = struct {
         };
     }
 
-    fn resetTranscript(self: *Dtls) void {
-        self.sha256Transcript = Sha256.init(.{});
-        self.sha384Transcript = Sha384.init(.{});
-    }
-
     fn updateTranscript(self: *Dtls, typ: HandshakeType, msgSeq: u16, body: []const u8) void {
         var header: [12]u8 = undefined;
         header[0] = @backingInt(typ);
@@ -1046,10 +975,8 @@ pub const Dtls = struct {
         std.mem.writeInt(u24, header[6..9], 0, .big);
         std.mem.writeInt(u24, header[9..12], @intCast(body.len), .big);
 
-        self.sha256Transcript.update(&header);
-        self.sha256Transcript.update(body);
-        self.sha384Transcript.update(&header);
-        self.sha384Transcript.update(body);
+        self.transcript.update(&header);
+        self.transcript.update(body);
     }
 
     fn buildHandshakeMessage(typ: HandshakeType, msgSeq: u16, body: []const u8, output: []u8) []u8 {

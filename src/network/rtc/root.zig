@@ -13,6 +13,9 @@ pub const Record = @import("./Record.zig");
 pub const CipherState = @import("./Types/CipherState.zig").CipherState;
 pub const ReplayWindow = @import("./Types/ReplayWindow.zig").ReplayWindow;
 pub const TrafficKeys = @import("./Types/TrafficKeys.zig").TrafficKeys;
+pub const TlsServer = @import("./tls/TlsServer.zig").TlsServer;
+pub const TlsSession = @import("./tls/TlsSession.zig").TlsSession;
+
 pub const Certificate = @import("./Types/Certificate.zig").Certificate;
 pub const IceCandidate = @import("./Types/IceCandidate.zig").IceCandidate;
 pub const IcePair = @import("./Types/IcePair.zig").IcePair;
@@ -46,6 +49,8 @@ test {
     _ = Dtls;
     _ = Sctp;
     _ = Record;
+    _ = TlsServer;
+    _ = TlsSession;
     _ = ReplayWindow;
     _ = Certificate;
     _ = IceCandidate;

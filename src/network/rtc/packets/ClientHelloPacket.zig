@@ -3,6 +3,7 @@ const std = @import("std");
 const Record = @import("../Record.zig");
 const CipherSuite = @import("../enums/CipherSuite.zig").CipherSuite;
 const NamedCurve = @import("../enums/NamedCurve.zig").NamedCurve;
+const ExtensionType = @import("../enums/ExtensionType.zig").ExtensionType;
 
 pub const ClientHelloPacket = struct {
     random: [32]u8,
@@ -122,7 +123,7 @@ pub const ClientHelloPacket = struct {
             const extEnd = @min(pos + extTotal, body.len);
 
             while (pos + 4 <= extEnd) {
-                const extType = std.mem.readInt(u16, body[pos..][0..2], .big);
+                const extType: ExtensionType = @fromBackingInt(std.mem.readInt(u16, body[pos..][0..2], .big));
                 const extLen = std.mem.readInt(u16, body[pos + 2 ..][0..2], .big);
                 pos += 4;
                 if (pos + extLen > extEnd) break;
@@ -130,15 +131,19 @@ pub const ClientHelloPacket = struct {
                 const extData = body[pos..][0..extLen];
                 pos += extLen;
 
-                if (extType == 0x0017) {
-                    ems = true;
-                } else if (extType == 0x000a and extData.len >= 2) {
-                    const listLen = std.mem.readInt(u16, extData[0..2], .big);
-                    var gPos: usize = 2;
-                    while (gPos + 2 <= @min(2 + @as(usize, listLen), extData.len)) : (gPos += 2) {
-                        const g = std.mem.readInt(u16, extData[gPos..][0..2], .big);
-                        if (g == @backingInt(NamedCurve.X25519)) hasX25519 = true;
-                    }
+                switch (extType) {
+                    .ExtendedMasterSecret => ems = true,
+                    .SupportedGroups => {
+                        if (extData.len < 2) continue;
+                        const listEnd = @min(2 + @as(usize, std.mem.readInt(u16, extData[0..2], .big)), extData.len);
+
+                        var gPos: usize = 2;
+                        while (gPos + 2 <= listEnd) : (gPos += 2) {
+                            const group = std.mem.readInt(u16, extData[gPos..][0..2], .big);
+                            if (group == @backingInt(NamedCurve.X25519)) hasX25519 = true;
+                        }
+                    },
+                    else => {},
                 }
             }
         }

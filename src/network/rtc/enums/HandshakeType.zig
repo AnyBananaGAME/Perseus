@@ -3,6 +3,7 @@ pub const HandshakeType = enum(u8) {
     ClientHello = 1,
     ServerHello = 2,
     HelloVerifyRequest = 3,
+    EncryptedExtensions = 8,
     Certificate = 11,
     ServerKeyExchange = 12,
     CertificateRequest = 13,

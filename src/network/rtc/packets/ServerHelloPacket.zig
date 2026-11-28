@@ -2,6 +2,7 @@ const std = @import("std");
 
 const Record = @import("../Record.zig");
 const CipherSuite = @import("../enums/CipherSuite.zig").CipherSuite;
+const ExtensionType = @import("../enums/ExtensionType.zig").ExtensionType;
 
 pub const ServerHelloPacket = struct {
     random: [32]u8,
@@ -65,11 +66,11 @@ pub const ServerHelloPacket = struct {
             const extEnd = @min(extPos + extTotal, body.len);
 
             while (extPos + 4 <= extEnd) {
-                const extType = std.mem.readInt(u16, body[extPos..][0..2], .big);
+                const extType: ExtensionType = @fromBackingInt(std.mem.readInt(u16, body[extPos..][0..2], .big));
                 const extLen = std.mem.readInt(u16, body[extPos + 2 ..][0..2], .big);
                 extPos += 4;
                 if (extPos + extLen > extEnd) break;
-                if (extType == 0x0017) ems = true;
+                if (extType == .ExtendedMasterSecret) ems = true;
                 extPos += extLen;
             }
         }

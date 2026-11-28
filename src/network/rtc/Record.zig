@@ -13,8 +13,10 @@ pub const TrafficKeys = @import("./Types/TrafficKeys.zig").TrafficKeys;
 
 pub const dtls12Version: u16 = 0xFEFD;
 pub const tls12Version: u16 = 0x0303;
+pub const tls13Version: u16 = 0x0304;
 pub const headerLen: usize = 13;
 pub const tlsHeaderLen: usize = 5;
+pub const tlsMaxPlaintext: usize = 16384;
 pub const tagLen: usize = 16;
 pub const maxRecordOverhead: usize = headerLen + 8 + tagLen;
 
