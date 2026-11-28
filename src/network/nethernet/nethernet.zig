@@ -54,7 +54,7 @@ pub const NetherNet = struct {
         const identity = if (options.ephemeralIdentity)
             ServerIdentity.initEphemeral(io)
         else
-            try ServerIdentity.init(io);
+            try ServerIdentity.initAt(io, options.identityKeyPath);
 
         return .{
             .io = io,

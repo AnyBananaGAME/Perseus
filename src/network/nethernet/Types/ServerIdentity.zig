@@ -1,6 +1,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+const NetherNetSignalingOptions = @import("NetherNetSignalingOptions.zig").NetherNetSignalingOptions;
+
 const Ecdsa = std.crypto.sign.ecdsa.EcdsaP384Sha384;
 const Base64 = std.base64.url_safe_no_pad.Encoder;
 const Sha256 = std.crypto.hash.sha2.Sha256;
@@ -17,10 +19,26 @@ pub const ServerIdentity = struct {
     assertionLen: usize = 0,
 
     pub fn init(io: std.Io) !ServerIdentity {
-        const cwd = std.Io.Dir.cwd();
-        try cwd.createDirPath(io, ".perseus");
+        const options: NetherNetSignalingOptions = .{};
+        return initAt(io, options.identityKeyPath);
+    }
 
-        var lock = try cwd.createFile(io, ".perseus/identity.lock", .{
+    pub fn initAt(io: std.Io, path: []const u8) !ServerIdentity {
+        const name = std.fs.path.basename(path);
+        if (name.len == 0 or !std.mem.endsWith(u8, path, name) or
+            std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..") or
+            std.ascii.endsWithIgnoreCase(name, ".lock"))
+            return error.InvalidIdentityPath;
+
+        var lockBuf: [std.Io.Dir.max_name_bytes]u8 = undefined;
+        const lockName = std.fmt.bufPrint(&lockBuf, "{s}.lock", .{name}) catch return error.NameTooLong;
+
+        const cwd = std.Io.Dir.cwd();
+        const parent = std.fs.path.dirname(path);
+        const dir = if (parent) |folder| try cwd.createDirPathOpen(io, folder, .{}) else cwd;
+        defer if (parent != null) dir.close(io);
+
+        var lock = try dir.createFile(io, lockName, .{
             .truncate = false,
             .lock = .exclusive,
             .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600),
@@ -30,25 +48,17 @@ pub const ServerIdentity = struct {
         var secret: [Ecdsa.SecretKey.encoded_length]u8 = undefined;
         defer std.crypto.secureZero(u8, &secret);
 
-        var file = cwd.openFile(io, ".perseus/identity.key", .{}) catch |err| switch (err) {
+        var file = dir.openFile(io, name, .{}) catch |err| switch (err) {
             error.FileNotFound => {
                 const keyPair = Ecdsa.KeyPair.generate(io);
                 secret = keyPair.secret_key.toBytes();
 
-                const stage = ".perseus/identity-stage.key";
-                cwd.deleteFile(io, stage) catch {};
-                defer cwd.deleteFile(io, stage) catch {};
-
-                {
-                    var staged = try cwd.createFile(io, stage, .{
-                        .exclusive = true,
-                        .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600),
-                    });
-                    defer staged.close(io);
-                    try staged.writeStreamingAll(io, &secret);
-                }
-
-                try cwd.rename(stage, cwd, ".perseus/identity.key", io);
+                var key = try dir.createFileAtomic(io, name, .{
+                    .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600),
+                });
+                defer key.deinit(io);
+                try key.file.writeStreamingAll(io, &secret);
+                try key.link(io);
                 return .{ .io = io, .keyPair = keyPair };
             },
             else => |openErr| return openErr,

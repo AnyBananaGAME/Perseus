@@ -147,6 +147,7 @@ fn mapError(err: anyerror) i32 {
         error.ChannelNotOpen => Status.channel_not_open,
         error.BufferTooSmall, error.NoSpaceLeft => Status.buffer_too_small,
         error.InvalidOffer, error.InvalidSdp => Status.invalid_offer,
+        error.InvalidIdentityPath => Status.invalid_argument,
         error.SendQueueFull => Status.send_queue_full,
         else => Status.failed,
     });
@@ -188,6 +189,16 @@ pub export fn perseus_nethernet_create(
     options: ?*const PerseusOptions,
     out_handle: ?*?*NetherNetHandle,
 ) callconv(.c) i32 {
+    return perseus_nethernet_create_with_identity(network_id, advertisement, options, null, out_handle);
+}
+
+pub export fn perseus_nethernet_create_with_identity(
+    network_id: u64,
+    advertisement: ?*const PerseusAdvertisement,
+    options: ?*const PerseusOptions,
+    identity_key_path: ?[*:0]const u8,
+    out_handle: ?*?*NetherNetHandle,
+) callconv(.c) i32 {
     const adPtr = advertisement orelse return @backingInt(Status.invalid_argument);
     const outPtr = out_handle orelse return @backingInt(Status.invalid_argument);
     outPtr.* = null;
@@ -209,25 +220,25 @@ pub export fn perseus_nethernet_create(
     };
 
     const handle = allocator.create(NetherNetHandle) catch return @backingInt(Status.out_of_memory);
-    errdefer allocator.destroy(handle);
+    defer if (outPtr.* == null) allocator.destroy(handle);
 
     handle.name = dupeCString(adPtr.name) catch return @backingInt(Status.out_of_memory);
-    errdefer allocator.free(handle.name);
+    defer if (outPtr.* == null) allocator.free(handle.name);
 
     handle.version = dupeCString(adPtr.version) catch return @backingInt(Status.out_of_memory);
-    errdefer allocator.free(handle.version);
+    defer if (outPtr.* == null) allocator.free(handle.version);
 
     handle.level = dupeCString(adPtr.level) catch return @backingInt(Status.out_of_memory);
-    errdefer allocator.free(handle.level);
+    defer if (outPtr.* == null) allocator.free(handle.level);
 
     handle.nonce = dupeCString(adPtr.nonce) catch return @backingInt(Status.out_of_memory);
-    errdefer allocator.free(handle.nonce);
+    defer if (outPtr.* == null) allocator.free(handle.nonce);
 
     handle.certPath = dupeOptionalCString(opts.tls_certificate_path) catch return @backingInt(Status.out_of_memory);
-    errdefer if (handle.certPath) |p| allocator.free(p);
+    defer if (outPtr.* == null) if (handle.certPath) |p| allocator.free(p);
 
     handle.keyPath = dupeOptionalCString(opts.tls_private_key_path) catch return @backingInt(Status.out_of_memory);
-    errdefer if (handle.keyPath) |p| allocator.free(p);
+    defer if (outPtr.* == null) if (handle.keyPath) |p| allocator.free(p);
 
     handle.lifecycle = .init;
     handle.listenerDone = .init;
@@ -238,7 +249,7 @@ pub export fn perseus_nethernet_create(
     handle.stateCallback = .init(null);
     handle.stateUserData = .init(null);
     handle.threaded = std.Io.Threaded.init(allocator, .{});
-    errdefer handle.threaded.deinit();
+    defer if (outPtr.* == null) handle.threaded.deinit();
 
     const ad: ServerAdvertisement = .{
         .name = handle.name,
@@ -266,6 +277,7 @@ pub export fn perseus_nethernet_create(
         .advertisedAddress = advertisedAddress,
         .maxPeers = if (opts.max_peers > 0) opts.max_peers else defaults.maxPeers,
         .ephemeralIdentity = opts.ephemeral_identity != 0,
+        .identityKeyPath = if (identity_key_path) |path| std.mem.span(path) else defaults.identityKeyPath,
     };
 
     handle.nn = NetherNet.init(handle.threaded.io(), network_id, ad, allocator, nnOptions) catch |err| {

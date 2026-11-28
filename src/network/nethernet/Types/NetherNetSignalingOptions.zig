@@ -10,4 +10,5 @@ pub const NetherNetSignalingOptions = struct {
     advertisedAddress: ?[4]u8 = null,
     maxPeers: usize = 256,
     ephemeralIdentity: bool = false,
+    identityKeyPath: []const u8 = ".nethernet/nethernet.key",
 };

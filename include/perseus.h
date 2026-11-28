@@ -94,6 +94,14 @@ int32_t perseus_nethernet_create(
     PerseusNetherNet **out_handle
 );
 
+int32_t perseus_nethernet_create_with_identity(
+    uint64_t network_id,
+    const PerseusAdvertisement *advertisement,
+    const PerseusOptions *options,
+    const char *identity_key_path,
+    PerseusNetherNet **out_handle
+);
+
 void perseus_nethernet_destroy(PerseusNetherNet *handle);
 
 int32_t perseus_nethernet_set_data_callback(
