@@ -496,8 +496,8 @@ test "NetherNet end-to-end HTTPS signaling, LAN discovery, and bidirectional Dat
         try std.testing.expectEqual(@as(u64, 123456789), resp.senderId);
         var stream = BinaryStream.init(@constCast(resp.data), 0);
         const decodedAd = try ServerAdvertisement.read(&stream);
-        try std.testing.expectEqualStrings("Perseus Pure-Zig", decodedAd.name);
-        try std.testing.expectEqual(@as(i32, 786), decodedAd.protocol);
+        try std.testing.expectEqualStrings(ad.name, decodedAd.name);
+        try std.testing.expectEqual(ad.protocol, decodedAd.protocol);
     }
 
     var clientState: ClientState = .{};
@@ -633,7 +633,9 @@ test "NetherNet end-to-end HTTPS signaling, LAN discovery, and bidirectional Dat
         }
         const resp = respBuf[0..total];
         try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200 OK\r\n"));
-        try std.testing.expect(std.mem.indexOf(u8, resp, "\"name\":\"Perseus Pure-Zig\"") != null);
+        var nameBuf: [64]u8 = undefined;
+        const name = try std.fmt.bufPrint(&nameBuf, "\"name\":\"{s}\"", .{ad.name});
+        try std.testing.expect(std.mem.indexOf(u8, resp, name) != null);
     }
 
     {
