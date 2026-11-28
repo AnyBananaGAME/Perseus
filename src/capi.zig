@@ -569,6 +569,7 @@ test "C API handles full WebRTC DataChannel echo through C callback, send, and s
         opened: std.atomic.Value(usize) = .init(0),
         gotFirst: std.atomic.Value(bool) = .init(false),
         gotSecond: std.atomic.Value(bool) = .init(false),
+        disconnected: std.atomic.Value(bool) = .init(false),
 
         fn onEvent(ctx: ?*anyopaque, _: rtc.PeerId, event: rtc.PeerEvent) void {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
@@ -578,6 +579,7 @@ test "C API handles full WebRTC DataChannel echo through C callback, send, and s
                     if (std.mem.eql(u8, msg.data, "\x00first")) self.gotFirst.store(true, .release);
                     if (std.mem.eql(u8, msg.data, "\x00second")) self.gotSecond.store(true, .release);
                 },
+                .disconnected => self.disconnected.store(true, .release),
                 else => {},
             }
         }
@@ -660,4 +662,11 @@ test "C API handles full WebRTC DataChannel echo through C callback, send, and s
     try std.testing.expect(clientState.gotFirst.load(.acquire));
     try std.testing.expect(clientState.gotSecond.load(.acquire));
     try std.testing.expectEqual(@as(usize, 2), echo.received.load(.acquire));
+
+    perseus_nethernet_stop(handle);
+    for (0..200) |_| {
+        if (clientState.disconnected.load(.acquire)) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expect(clientState.disconnected.load(.acquire));
 }

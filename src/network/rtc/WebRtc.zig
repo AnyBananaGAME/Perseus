@@ -336,6 +336,29 @@ pub const WebRtc = struct {
         txBatch.flush();
     }
 
+    pub fn closeAll(self: *WebRtc) void {
+        var batch: TxBatch = .{ .rtc = self };
+        var idx: usize = 0;
+        while (true) : (idx += 1) {
+            batch.count = 0;
+            const id, const cb, const ctx = blk: {
+                self.mutex.lockUncancelable(self.io);
+                defer self.mutex.unlock(self.io);
+
+                if (idx >= self.slots.items.len) return;
+                const slot = &self.slots.items[idx];
+                if (!slot.active) continue;
+                const id = slot.id;
+                slot.peer.close(TxBatch.capture, &batch);
+                self.releaseSlot(idx);
+                break :blk .{ id, self.eventCallback, self.eventContext };
+            };
+
+            batch.flush();
+            if (cb) |callback| callback(ctx, id, .disconnected);
+        }
+    }
+
     pub fn stop(self: *WebRtc) void {
         self.running.store(false, .release);
         self.stopped.set(self.io);
@@ -597,6 +620,7 @@ pub const WebRtc = struct {
         controlling: bool,
         entropy: *const [Peer.initEntropyLen]u8,
     ) !usize {
+        if (!self.running.load(.acquire)) return error.WebRtcStopped;
         if (self.activePeerCount >= self.maxPeers) return error.TooManyPeers;
 
         for (self.slots.items, 0..) |*slot, i| {

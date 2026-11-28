@@ -71,6 +71,7 @@ pub const NetherNet = struct {
     pub fn listen(self: *NetherNet) !void {
         self.webrtc.setEventCallback(onRtcEvent, self);
         defer self.webrtc.setEventCallback(null, null);
+        defer self.webrtc.closeAll();
 
         const Result = union(enum) {
             rtc: anyerror!void,
