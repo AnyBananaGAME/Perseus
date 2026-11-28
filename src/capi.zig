@@ -61,6 +61,8 @@ pub const PerseusOptions = extern struct {
     lan_address: ?[*:0]const u8 = null,
     http_address: ?[*:0]const u8 = null,
     rtc_address: ?[*:0]const u8 = null,
+    advertised_address: ?[*:0]const u8 = null,
+    max_peers: u32 = 0,
 };
 
 pub const PerseusPorts = extern struct {
@@ -115,6 +117,15 @@ fn parseOptionalAddress(value: ?[*:0]const u8, default: std.Io.net.IpAddress) !s
     const text = std.mem.span(ptr);
     if (text.len == 0) return default;
     return std.Io.net.IpAddress.parseLiteral(text);
+}
+
+fn parseOptionalIpv4(value: ?[*:0]const u8) !?[4]u8 {
+    const ptr = value orelse return null;
+    const raw = std.mem.span(ptr);
+    if (raw.len == 0) return null;
+    const text = if (std.mem.indexOfScalar(u8, raw, ':')) |colon| raw[0..colon] else raw;
+    const addr = try std.Io.net.Ip4Address.parse(text, 0);
+    return addr.bytes;
 }
 
 fn decodeChannel(channel: u8) ?NetherNetDataChannel {
@@ -189,6 +200,9 @@ pub export fn perseus_nethernet_create(
     const rtcAddress = parseOptionalAddress(opts.rtc_address, defaults.rtcAddress) catch {
         return @backingInt(Status.invalid_argument);
     };
+    const advertisedAddress = parseOptionalIpv4(opts.advertised_address) catch {
+        return @backingInt(Status.invalid_argument);
+    };
 
     const handle = allocator.create(NetherNetHandle) catch return @backingInt(Status.out_of_memory);
     errdefer allocator.destroy(handle);
@@ -241,6 +255,8 @@ pub export fn perseus_nethernet_create(
         .lanAddress = lanAddress,
         .httpAddress = httpAddress,
         .rtcAddress = rtcAddress,
+        .advertisedAddress = advertisedAddress,
+        .maxPeers = if (opts.max_peers > 0) opts.max_peers else defaults.maxPeers,
         .ephemeralIdentity = opts.ephemeral_identity != 0,
     };
 

@@ -7,6 +7,7 @@ pub const EventCallback = *const fn (context: ?*anyopaque, peerId: PeerId, event
 
 pub const WebRtcConfig = struct {
     bindAddress: net.IpAddress = .{ .ip4 = .{ .bytes = .{ 0, 0, 0, 0 }, .port = 0 } },
+    advertisedAddress: ?[4]u8 = null,
     eventCallback: ?EventCallback = null,
     eventContext: ?*anyopaque = null,
     maxPeers: usize = 256,

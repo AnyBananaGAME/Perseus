@@ -56,6 +56,8 @@ typedef struct PerseusOptions {
     const char *lan_address;
     const char *http_address;
     const char *rtc_address;
+    const char *advertised_address;
+    uint32_t max_peers;
 } PerseusOptions;
 
 typedef struct PerseusPorts {

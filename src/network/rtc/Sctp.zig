@@ -16,15 +16,16 @@ pub const maxInFlight: usize = 128;
 pub const maxInFlightBytes: usize = 128 * 1024;
 pub const maxOutOfOrderSlots: usize = 64;
 pub const maxStreams: usize = 32;
-pub const maxReassemblySize: usize = 65536;
+pub const inlineReassemblySize: usize = 65536;
+pub const maxReassemblySize: usize = 262144;
 
 const maxBundledPacketSize = 1180;
 const maxBundledDataChunks = 8;
 const bundledChunkPayload = maxBundledPacketSize - Packet.commonHeaderLen - Packet.dataHeaderLen - 16;
 
 const congestionMtu: usize = 1220;
-const initialCwnd: usize = 4380;
-const maxCwnd: usize = 52 * 1024;
+const initialCwnd: usize = 10 * congestionMtu;
+const maxCwnd: usize = maxInFlightBytes;
 const initialRtoNs: i96 = 300 * std.time.ns_per_ms;
 const minRtoNs: i96 = 100 * std.time.ns_per_ms;
 const maxRtoNs: i96 = 5 * std.time.ns_per_s;
@@ -102,13 +103,15 @@ pub const Sctp = struct {
     oooChunks: [maxOutOfOrderSlots]BufferedChunk = undefined,
     oooMask: u64 = 0,
 
-    // Fragmented message reassembly buffer.
+    // Fragmented message reassembly buffer
     reasmActive: bool = false,
     reasmStreamId: u16 = 0,
     reasmPpid: u32 = 0,
     reasmNextTsn: u32 = 0,
     reasmLen: usize = 0,
-    reasmBuf: [maxReassemblySize]u8 = undefined,
+    reasmBuf: [inlineReassemblySize]u8 = undefined,
+    reasmAllocator: ?std.mem.Allocator = null,
+    reasmHeap: ?[]u8 = null,
 
     pub const entropyLen: usize = 40;
 
@@ -130,7 +133,15 @@ pub const Sctp = struct {
     }
 
     pub fn deinit(self: *Sctp) void {
+        self.freeReasmHeap();
         std.crypto.secureZero(u8, &self.cookieSecret);
+    }
+
+    fn freeReasmHeap(self: *Sctp) void {
+        if (self.reasmHeap) |heap| {
+            if (self.reasmAllocator) |alloc| alloc.free(heap);
+            self.reasmHeap = null;
+        }
     }
 
     pub fn startConnect(self: *Sctp, nowNs: i96, sendFn: SendFn, sendCtx: ?*anyopaque) !void {
@@ -785,6 +796,7 @@ pub const Sctp = struct {
         }
 
         if (data.beginning()) {
+            self.freeReasmHeap();
             if (data.payload.len > self.reasmBuf.len) {
                 self.reasmActive = false;
                 return;
@@ -801,25 +813,48 @@ pub const Sctp = struct {
         }
 
         if (!self.reasmActive or data.streamId != self.reasmStreamId or data.tsn != self.reasmNextTsn) {
+            self.freeReasmHeap();
             self.reasmActive = false;
             return;
         }
 
-        if (self.reasmLen + data.payload.len > self.reasmBuf.len) {
+        const newLen = self.reasmLen + data.payload.len;
+        if (newLen > maxReassemblySize) {
+            self.freeReasmHeap();
             self.reasmActive = false;
             return;
         }
 
-        @memcpy(self.reasmBuf[self.reasmLen..][0..data.payload.len], data.payload);
-        self.reasmLen += data.payload.len;
+        if (self.reasmHeap == null and newLen <= self.reasmBuf.len) {
+            @memcpy(self.reasmBuf[self.reasmLen..][0..data.payload.len], data.payload);
+        } else {
+            const heap = self.reasmHeap orelse blk: {
+                const alloc = self.reasmAllocator orelse {
+                    self.reasmActive = false;
+                    return;
+                };
+                const buf = alloc.alloc(u8, maxReassemblySize) catch {
+                    self.reasmActive = false;
+                    return;
+                };
+                @memcpy(buf[0..self.reasmLen], self.reasmBuf[0..self.reasmLen]);
+                self.reasmHeap = buf;
+                break :blk buf;
+            };
+            @memcpy(heap[self.reasmLen..][0..data.payload.len], data.payload);
+        }
+
+        self.reasmLen = newLen;
         self.reasmNextTsn = data.tsn +% 1;
 
         if (data.ending()) {
             self.reasmActive = false;
+            defer self.freeReasmHeap();
             if (!data.unordered() and data.streamId < maxStreams) {
                 self.inStreamSeq[data.streamId] = data.streamSeq +% 1;
             }
-            onMessage(msgCtx, self.reasmStreamId, self.reasmPpid, self.reasmBuf[0..self.reasmLen]);
+            const assembled = if (self.reasmHeap) |heap| heap[0..self.reasmLen] else self.reasmBuf[0..self.reasmLen];
+            onMessage(msgCtx, self.reasmStreamId, self.reasmPpid, assembled);
         }
     }
 
@@ -1453,46 +1488,46 @@ test "SCTP congestion and retransmission" {
     sctp.init(5000, 5000, &entropy);
     sctp.state = .Established;
     const first = sctp.nextTsn;
-    const payload: [maxChunkPayload * 5]u8 = @splat(0xab);
+    const payload: [maxChunkPayload * 12]u8 = @splat(0xab);
     try sctp.send(0, 53, &payload, false, null, 0, Capture.send, &sent);
-    try std.testing.expectEqual(@as(usize, 3), sent.packets);
-    try std.testing.expectEqual(first +% 3, sctp.nextSendTsn);
-    try std.testing.expectEqual(first +% 5, sctp.nextTsn);
+    try std.testing.expectEqual(@as(usize, 10), sent.packets);
+    try std.testing.expectEqual(first +% 10, sctp.nextSendTsn);
+    try std.testing.expectEqual(first +% 12, sctp.nextTsn);
 
     var sack: [12]u8 = @splat(0);
-    std.mem.writeInt(u32, sack[0..4], first +% 4, .big);
+    std.mem.writeInt(u32, sack[0..4], first +% 11, .big);
     std.mem.writeInt(u32, sack[4..8], 32 * 1024, .big);
     try sctp.handleSack(&sack, 10 * std.time.ns_per_ms, Capture.send, &sent);
-    try std.testing.expectEqual(@as(usize, 3), sent.packets);
+    try std.testing.expectEqual(@as(usize, 10), sent.packets);
 
     std.mem.writeInt(u32, sack[0..4], first, .big);
     try sctp.handleSack(&sack, 10 * std.time.ns_per_ms, Capture.send, &sent);
     try std.testing.expect(sctp.cwnd > initialCwnd);
-    try std.testing.expectEqual(first +% 5, sctp.nextSendTsn);
+    try std.testing.expectEqual(first +% 12, sctp.nextSendTsn);
 
     const rto = sctp.rtoNs;
     const now = rto + 10 * std.time.ns_per_ms;
     try sctp.poll(now, Capture.send, &sent);
-    try std.testing.expectEqual(@as(usize, 6), sent.packets);
+    try std.testing.expectEqual(@as(usize, 13), sent.packets);
     try std.testing.expectEqual(first +% 1, sent.lastTsn);
     try std.testing.expectEqual(congestionMtu, sctp.cwnd);
     try std.testing.expectEqual(rto * 2, sctp.rtoNs);
     try sctp.poll(now + 1, Capture.send, &sent);
-    try std.testing.expectEqual(@as(usize, 6), sent.packets);
+    try std.testing.expectEqual(@as(usize, 13), sent.packets);
 
-    std.mem.writeInt(u32, sack[0..4], first +% 4, .big);
+    std.mem.writeInt(u32, sack[0..4], first +% 11, .big);
     std.mem.writeInt(u32, sack[4..8], 0, .big);
     try sctp.handleSack(&sack, now + 1, Capture.send, &sent);
     try sctp.send(0, 53, "queued", false, null, now + 2, Capture.send, &sent);
-    try std.testing.expectEqual(@as(usize, 6), sent.packets);
+    try std.testing.expectEqual(@as(usize, 13), sent.packets);
     try sctp.poll(now + sctp.rtoNs, Capture.send, &sent);
-    try std.testing.expectEqual(@as(usize, 7), sent.packets);
-    try std.testing.expectEqual(first +% 5, sent.lastTsn);
+    try std.testing.expectEqual(@as(usize, 14), sent.packets);
+    try std.testing.expectEqual(first +% 12, sent.lastTsn);
     try sctp.send(0, 53, "still queued", false, null, now + sctp.rtoNs + 1, Capture.send, &sent);
-    try std.testing.expectEqual(@as(usize, 7), sent.packets);
+    try std.testing.expectEqual(@as(usize, 14), sent.packets);
     std.mem.writeInt(u32, sack[4..8], 4096, .big);
     try sctp.handleSack(&sack, now + sctp.rtoNs + 2, Capture.send, &sent);
-    try std.testing.expectEqual(@as(usize, 8), sent.packets);
+    try std.testing.expectEqual(@as(usize, 15), sent.packets);
 }
 
 test "SCTP fast recovery after three gap ACKs" {

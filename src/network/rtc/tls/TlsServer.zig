@@ -486,7 +486,10 @@ pub const TlsServer = struct {
     }
 
     fn readFileInto(io: std.Io, dir: std.Io.Dir, subPath: []const u8, buffer: []u8) ![]u8 {
-        var file = try dir.openFile(io, subPath, .{});
+        var file = if (std.fs.path.isAbsolute(subPath))
+            try std.Io.Dir.openFileAbsolute(io, subPath, .{})
+        else
+            try dir.openFile(io, subPath, .{});
         defer file.close(io);
 
         const stat = try file.stat(io);

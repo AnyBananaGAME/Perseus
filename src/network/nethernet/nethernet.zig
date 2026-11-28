@@ -40,6 +40,8 @@ pub const NetherNet = struct {
     ) !NetherNet {
         var webrtc = try rtc.WebRtc.init(allocator, io, .{
             .bindAddress = options.rtcAddress,
+            .advertisedAddress = options.advertisedAddress,
+            .maxPeers = options.maxPeers,
         });
         errdefer webrtc.deinit();
 

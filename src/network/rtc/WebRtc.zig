@@ -34,12 +34,14 @@ pub const WebRtc = struct {
     slots: std.ArrayListUnmanaged(Slot) = .empty,
     idToSlot: std.AutoHashMapUnmanaged(PeerId, usize) = .empty,
     addrToSlot: std.AutoHashMapUnmanaged(u64, usize) = .empty,
+    ufragToSlot: std.AutoHashMapUnmanaged(u64, usize) = .empty,
     lastAddrKey: ?u64 = null,
     lastAddrSlot: usize = 0,
     lastPeerId: PeerId = 0,
     lastPeerSlot: usize = 0,
     maxPeers: usize = 256,
     activePeerCount: usize = 0,
+    unroutedPeerCount: usize = 0,
     nextPeerId: PeerId = 1,
     eventCallback: ?EventCallback = null,
     eventContext: ?*anyopaque = null,
@@ -64,6 +66,11 @@ pub const WebRtc = struct {
             } });
             if (result.device_io_control.u.Status != .SUCCESS)
                 std.log.debug("UDP receive window: {t}", .{result.device_io_control.u.Status});
+        } else if (builtin.os.tag == .linux) {
+            const linux = std.os.linux;
+            const bufSize: u32 = 1024 * 1024;
+            _ = linux.setsockopt(socket.handle, linux.SOL.SOCKET, linux.SO.RCVBUF, std.mem.asBytes(&bufSize), @sizeOf(u32));
+            _ = linux.setsockopt(socket.handle, linux.SOL.SOCKET, linux.SO.SNDBUF, std.mem.asBytes(&bufSize), @sizeOf(u32));
         }
 
         var cert = try Certificate.generate(io);
@@ -84,17 +91,44 @@ pub const WebRtc = struct {
             .ip4 => |ip4| ip4.bytes[0] == 127,
             .ip6 => false,
         };
-        if (isLoopbackBind) {
+        if (config.advertisedAddress) |advBytes| {
             rtc.hostCandidates[0] = .{
                 .foundation = 1,
                 .component = 1,
                 .priority = IceCandidate.hostPriority(65535),
-                .address = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = boundPort } },
+                .address = .{ .ip4 = .{ .bytes = advBytes, .port = boundPort } },
                 .typ = .Host,
             };
             rtc.hostCandidateCount = 1;
+        }
+        if (isLoopbackBind) {
+            if (rtc.hostCandidateCount == 0) {
+                rtc.hostCandidates[0] = .{
+                    .foundation = 1,
+                    .component = 1,
+                    .priority = IceCandidate.hostPriority(65535),
+                    .address = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = boundPort } },
+                    .typ = .Host,
+                };
+                rtc.hostCandidateCount = 1;
+            }
         } else {
-            rtc.hostCandidateCount = Ice.gatherHostCandidates(socket, boundPort, &rtc.hostCandidates);
+            var gathered: [Ice.maxHostCandidates]IceCandidate = undefined;
+            const gatheredCount = Ice.gatherHostCandidates(socket, boundPort, &gathered);
+            for (gathered[0..gatheredCount]) |cand| {
+                if (rtc.hostCandidateCount >= Ice.maxHostCandidates) break;
+                if (config.advertisedAddress) |advBytes| {
+                    if (cand.address == .ip4 and std.mem.eql(u8, &cand.address.ip4.bytes, &advBytes))
+                        continue;
+                }
+                var copy = cand;
+                copy.foundation = @intCast(rtc.hostCandidateCount + 1);
+                if (rtc.hostCandidateCount > 0 and copy.priority == IceCandidate.hostPriority(65535)) {
+                    copy.priority = IceCandidate.hostPriority(@intCast(65535 - rtc.hostCandidateCount));
+                }
+                rtc.hostCandidates[rtc.hostCandidateCount] = copy;
+                rtc.hostCandidateCount += 1;
+            }
             if (rtc.hostCandidateCount == 0) {
                 rtc.hostCandidates[0] = .{
                     .foundation = 1,
@@ -126,6 +160,7 @@ pub const WebRtc = struct {
         self.slots.deinit(self.allocator);
         self.idToSlot.deinit(self.allocator);
         self.addrToSlot.deinit(self.allocator);
+        self.ufragToSlot.deinit(self.allocator);
         self.mutex.unlock(self.io);
         self.certificate.deinit();
     }
@@ -461,14 +496,31 @@ pub const WebRtc = struct {
 
             switch (pkt.payload) {
                 .bindingRequest => |req| if (req.username) |username| {
-                    for (self.slots.items, 0..) |*slot, i| {
-                        if (slot.active and slot.peer.ice.matchesUsername(username)) {
-                            return i;
+                    if (ufragFromUsername(username)) |key| {
+                        if (self.ufragToSlot.get(key)) |slotIdx| {
+                            if (slotIdx < self.slots.items.len) {
+                                const slot = &self.slots.items[slotIdx];
+                                if (slot.active and slot.peer.ice.matchesUsername(username)) {
+                                    return slotIdx;
+                                }
+                            }
                         }
                     }
                     return null;
                 },
                 .bindingResponse, .errorResponse => {
+                    if (addrKey(from)) |key| {
+                        if (self.addrToSlot.get(key)) |slotIdx| {
+                            if (slotIdx < self.slots.items.len and self.slots.items[slotIdx].active) {
+                                const slot = &self.slots.items[slotIdx];
+                                for (slot.peer.ice.pairs[0..slot.peer.ice.pairCount]) |pair| {
+                                    if (pair.hasTransaction and std.mem.eql(u8, &pair.transactionId, &pkt.transactionId)) {
+                                        return slotIdx;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     for (self.slots.items, 0..) |*slot, i| {
                         if (!slot.active) continue;
                         for (slot.peer.ice.pairs[0..slot.peer.ice.pairCount]) |pair| {
@@ -500,10 +552,10 @@ pub const WebRtc = struct {
             }
         }
 
-        if (stun) return null;
+        if (stun or self.unroutedPeerCount == 0) return null;
 
         for (self.slots.items, 0..) |*slot, i| {
-            if (!slot.active) continue;
+            if (!slot.active or slot.cachedAddrKey != null) continue;
             if (slot.peer.ice.selectedAddress) |selected| {
                 if (selected.eql(&from)) return i;
             }
@@ -524,15 +576,17 @@ pub const WebRtc = struct {
             if (self.addrToSlot.get(oldKey) == slotIdx) {
                 _ = self.addrToSlot.remove(oldKey);
             }
+            self.unroutedPeerCount += 1;
+            slot.cachedAddrKey = null;
         }
 
         if (newKey) |key| {
-            self.addrToSlot.put(self.allocator, key, slotIdx) catch {};
+            self.addrToSlot.put(self.allocator, key, slotIdx) catch return;
             self.lastAddrKey = key;
             self.lastAddrSlot = slotIdx;
+            slot.cachedAddrKey = key;
+            self.unroutedPeerCount -= 1;
         }
-
-        slot.cachedAddrKey = newKey;
     }
 
     fn acquireSlot(
@@ -550,12 +604,20 @@ pub const WebRtc = struct {
                 errdefer _ = self.idToSlot.remove(id);
 
                 slot.peer.init(role, &self.certificate, controlling, entropy);
+                errdefer slot.peer.deinit();
+                slot.peer.sctp.reasmAllocator = self.allocator;
+
+                const uKey = ufragToKey(slot.peer.ice.localUfrag());
+                try self.ufragToSlot.put(self.allocator, uKey, i);
+
                 slot.id = id;
                 slot.active = true;
                 slot.cachedAddrKey = null;
+                slot.ufragKey = uKey;
 
                 self.nextPeerId += 1;
                 self.activePeerCount += 1;
+                self.unroutedPeerCount += 1;
                 return i;
             }
         }
@@ -564,20 +626,27 @@ pub const WebRtc = struct {
         errdefer self.allocator.destroy(peer);
         peer.init(role, &self.certificate, controlling, entropy);
         errdefer peer.deinit();
+        peer.sctp.reasmAllocator = self.allocator;
 
         const id = self.nextPeerId;
         const slotIdx = self.slots.items.len;
         try self.idToSlot.put(self.allocator, id, slotIdx);
         errdefer _ = self.idToSlot.remove(id);
 
+        const uKey = ufragToKey(peer.ice.localUfrag());
+        try self.ufragToSlot.put(self.allocator, uKey, slotIdx);
+        errdefer _ = self.ufragToSlot.remove(uKey);
+
         try self.slots.append(self.allocator, .{
             .active = true,
             .id = id,
             .peer = peer,
             .cachedAddrKey = null,
+            .ufragKey = uKey,
         });
         self.nextPeerId += 1;
         self.activePeerCount += 1;
+        self.unroutedPeerCount += 1;
         return slotIdx;
     }
 
@@ -588,6 +657,9 @@ pub const WebRtc = struct {
 
         if (self.lastPeerId == slot.id) self.lastPeerId = 0;
         _ = self.idToSlot.remove(slot.id);
+        if (self.ufragToSlot.get(slot.ufragKey) == slotIdx) {
+            _ = self.ufragToSlot.remove(slot.ufragKey);
+        }
 
         if (slot.cachedAddrKey) |key| {
             if (self.lastAddrKey == key) self.lastAddrKey = null;
@@ -595,10 +667,13 @@ pub const WebRtc = struct {
                 _ = self.addrToSlot.remove(key);
             }
             slot.cachedAddrKey = null;
+        } else {
+            self.unroutedPeerCount -= 1;
         }
 
         slot.peer.deinit();
         slot.active = false;
+        slot.ufragKey = 0;
         self.activePeerCount -= 1;
     }
 
@@ -634,6 +709,19 @@ pub const WebRtc = struct {
             .ip4 => |ip4| (@as(u64, std.mem.readInt(u32, &ip4.bytes, .big)) << 16) | @as(u64, ip4.port),
             .ip6 => null,
         };
+    }
+
+    inline fn ufragToKey(ufrag: []const u8) u64 {
+        var bytes: [8]u8 = @splat(0);
+        const len = @min(ufrag.len, 8);
+        @memcpy(bytes[0..len], ufrag[0..len]);
+        return std.mem.readInt(u64, &bytes, .little);
+    }
+
+    inline fn ufragFromUsername(username: []const u8) ?u64 {
+        const colon = std.mem.indexOfScalar(u8, username, ':') orelse return null;
+        if (colon == 0 or colon > 8) return null;
+        return ufragToKey(username[0..colon]);
     }
 };
 

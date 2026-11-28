@@ -6,4 +6,5 @@ pub const PeerSlot = struct {
     id: PeerId = 0,
     peer: *Peer,
     cachedAddrKey: ?u64 = null,
+    ufragKey: u64 = 0,
 };

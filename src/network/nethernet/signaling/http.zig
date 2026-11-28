@@ -10,6 +10,7 @@ const NetherNetSignalingOptions = @import("../Types/NetherNetSignalingOptions.zi
 
 const maxHeadersLength = 16 * 1024;
 const maxSdpLength = 64 * 1024;
+const maxConcurrentRequests: u32 = 128;
 
 pub const HttpSignaling = struct {
     io: std.Io,
@@ -19,7 +20,7 @@ pub const HttpSignaling = struct {
     certPath: ?[]const u8,
     keyPath: ?[]const u8,
     listening: std.atomic.Value(bool),
-    busy: std.atomic.Value(u16) = .init(0),
+    activeRequests: std.atomic.Value(u32) = .init(0),
 
     pub fn init(io: std.Io, options: NetherNetSignalingOptions) !HttpSignaling {
         const listener = try options.httpAddress.listen(io, .{
@@ -74,20 +75,17 @@ pub const HttpSignaling = struct {
                 return;
             }
 
-            const available = ~self.busy.load(.acquire);
-            if (available == 0) {
+            const prev = self.activeRequests.fetchAdd(1, .acq_rel);
+            if (prev >= maxConcurrentRequests) {
+                _ = self.activeRequests.fetchSub(1, .release);
                 stream.close(self.io);
                 continue;
             }
 
-            const slot: u4 = @intCast(@ctz(available));
-            const mask = @as(u16, 1) << slot;
-            _ = self.busy.fetchOr(mask, .acq_rel);
-
             tasks.concurrent(self.io, serve, .{
-                self, nethernet, stream, sharedTls, mask,
+                self, nethernet, stream, sharedTls,
             }) catch |err| {
-                _ = self.busy.fetchAnd(~mask, .release);
+                _ = self.activeRequests.fetchSub(1, .release);
                 stream.close(self.io);
                 return err;
             };
@@ -99,9 +97,8 @@ pub const HttpSignaling = struct {
         nethernet: *NetherNet,
         connection: net.Stream,
         server: ?*const TlsServer,
-        mask: u16,
     ) void {
-        defer _ = self.busy.fetchAnd(~mask, .release);
+        defer _ = self.activeRequests.fetchSub(1, .release);
 
         var stream = connection;
         defer stream.close(self.io);
