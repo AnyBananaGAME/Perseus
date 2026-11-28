@@ -11,7 +11,9 @@ const ServerIdentity = @import("./Types/ServerIdentity.zig").ServerIdentity;
 const NetherNetSignalingOptions = @import("./Types/NetherNetSignalingOptions.zig").NetherNetSignalingOptions;
 const ServerAdvertisement = @import("./Types/ServerAdvertisement.zig").ServerAdvertisement;
 const NetherNetDataChannel = @import("./enums/NetherNetDataChannel.zig").NetherNetDataChannel;
+const NetherNetPeerEvent = @import("./enums/NetherNetPeerEvent.zig").NetherNetPeerEvent;
 const NetherNetDataCallback = @import("./Types/NetherNetDataCallback.zig").NetherNetDataCallback;
+const NetherNetStateCallback = @import("./Types/NetherNetStateCallback.zig").NetherNetStateCallback;
 const DiscoveryPacket = @import("./packets/DiscoveryPacket.zig").DiscoveryPacket;
 
 pub const NetherNet = struct {
@@ -26,6 +28,8 @@ pub const NetherNet = struct {
     stopped: std.Io.Event = .unset,
     dataCallback: ?NetherNetDataCallback = null,
     callbackContext: ?*anyopaque = null,
+    stateCallback: ?NetherNetStateCallback = null,
+    stateContext: ?*anyopaque = null,
 
     pub fn init(
         io: std.Io,
@@ -96,6 +100,25 @@ pub const NetherNet = struct {
     pub fn setDataCallback(self: *NetherNet, callback: ?NetherNetDataCallback, context: ?*anyopaque) void {
         self.dataCallback = callback;
         self.callbackContext = context;
+    }
+
+    pub fn setStateCallback(self: *NetherNet, callback: ?NetherNetStateCallback, context: ?*anyopaque) void {
+        self.stateCallback = callback;
+        self.stateContext = context;
+    }
+
+    pub fn disconnect(self: *NetherNet, remoteId: u64, connectionId: u64) bool {
+        const removed = blk: {
+            self.peers.mutex.lockUncancelable(self.io);
+            defer self.peers.mutex.unlock(self.io);
+            break :blk self.peers.removeBySession(remoteId, connectionId);
+        } orelse return false;
+
+        self.webrtc.closePeer(removed.rtcPeerId);
+        if (removed.notifiedConnected) {
+            if (self.stateCallback) |cb| cb(removed.remoteId, removed.connectionId, .Disconnected, self.stateContext);
+        }
+        return true;
     }
 
     pub fn send(
@@ -178,13 +201,18 @@ pub const NetherNet = struct {
             },
             .CandidateAdd => self.addCandidate(packet.senderId, signal) catch {},
             .ConnectError => {
-                const rtcPeerId = blk: {
+                const removed = blk: {
                     self.peers.mutex.lockUncancelable(self.io);
                     defer self.peers.mutex.unlock(self.io);
                     break :blk self.peers.removeBySession(packet.senderId, signal.connectionId);
                 };
 
-                if (rtcPeerId) |id| self.webrtc.closePeer(id);
+                if (removed) |peer| {
+                    self.webrtc.closePeer(peer.rtcPeerId);
+                    if (peer.notifiedConnected) {
+                        if (self.stateCallback) |cb| cb(peer.remoteId, peer.connectionId, .Disconnected, self.stateContext);
+                    }
+                }
             },
             .ConnectResponse => {},
         }
@@ -227,7 +255,12 @@ pub const NetherNet = struct {
             break :blk try self.peers.put(accepted.peerId, remoteId, connectionId, address);
         };
 
-        if (replaced) |id| self.webrtc.closePeer(id);
+        if (replaced) |peer| {
+            self.webrtc.closePeer(peer.rtcPeerId);
+            if (peer.notifiedConnected) {
+                if (self.stateCallback) |cb| cb(peer.remoteId, peer.connectionId, .Disconnected, self.stateContext);
+            }
+        }
         return .{ accepted.peerId, answer };
     }
 
@@ -242,7 +275,7 @@ pub const NetherNet = struct {
         const peerId, const answer = try self.acceptOffer(remoteId, connectionId, address, offer, &answerBuffer);
         errdefer {
             self.peers.mutex.lockUncancelable(self.io);
-            self.peers.removeByRtcId(peerId);
+            _ = self.peers.removeByRtcId(peerId);
             self.peers.mutex.unlock(self.io);
             self.webrtc.closePeer(peerId);
         }
@@ -287,20 +320,44 @@ pub const NetherNet = struct {
         switch (event) {
             .connected => {},
             .disconnected => {
-                self.peers.mutex.lockUncancelable(self.io);
-                defer self.peers.mutex.unlock(self.io);
-                self.peers.removeByRtcId(peerId);
+                const removed = blk: {
+                    self.peers.mutex.lockUncancelable(self.io);
+                    defer self.peers.mutex.unlock(self.io);
+                    break :blk self.peers.removeByRtcId(peerId);
+                };
+                if (removed) |peer| {
+                    if (peer.notifiedConnected) {
+                        if (self.stateCallback) |cb| cb(peer.remoteId, peer.connectionId, .Disconnected, self.stateContext);
+                    }
+                }
             },
             .channelOpen => |channel| {
                 const kind = NetherNetDataChannel.fromLabel(channel.label()) orelse return;
 
-                self.peers.mutex.lockUncancelable(self.io);
-                defer self.peers.mutex.unlock(self.io);
+                var notifyConnected = false;
+                var remoteId: u64 = 0;
+                var connectionId: u64 = 0;
 
-                const peer = self.peers.getByRtcId(peerId) orelse return;
-                switch (kind) {
-                    .Reliable => peer.reliableStream = channel.streamId,
-                    .Unreliable => peer.unreliableStream = channel.streamId,
+                {
+                    self.peers.mutex.lockUncancelable(self.io);
+                    defer self.peers.mutex.unlock(self.io);
+
+                    const peer = self.peers.getByRtcId(peerId) orelse return;
+                    switch (kind) {
+                        .Reliable => peer.reliableStream = channel.streamId,
+                        .Unreliable => peer.unreliableStream = channel.streamId,
+                    }
+
+                    if (!peer.notifiedConnected and peer.reliableStream != null and peer.unreliableStream != null) {
+                        peer.notifiedConnected = true;
+                        notifyConnected = true;
+                        remoteId = peer.remoteId;
+                        connectionId = peer.connectionId;
+                    }
+                }
+
+                if (notifyConnected) {
+                    if (self.stateCallback) |cb| cb(remoteId, connectionId, .Connected, self.stateContext);
                 }
             },
             .channelMessage => |message| {

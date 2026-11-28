@@ -10,4 +10,5 @@ pub const NetherNetPeer = struct {
     reliableStream: ?u16 = null,
     unreliableStream: ?u16 = null,
     active: bool = false,
+    notifiedConnected: bool = false,
 };

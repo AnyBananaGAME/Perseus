@@ -29,6 +29,27 @@ pub fn build(b: *std.Build) void {
     runCmd.step.dependOn(b.getInstallStep());
     runCmd.addPassthruArgs();
 
+    const capiMod = b.createModule(.{
+        .root_source_file = b.path("src/capi.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{
+            .{ .name = "Perseus", .module = mod },
+        },
+    });
+
+    const capiLib = b.addLibrary(.{
+        .linkage = .dynamic,
+        .name = "perseus",
+        .root_module = capiMod,
+    });
+    const installCapi = b.addInstallArtifact(capiLib, .{});
+    const installHeader = b.addInstallFileWithDir(b.path("include/perseus.h"), .header, "perseus.h");
+
+    const capiStep = b.step("capi", "Build the C ABI shared library");
+    capiStep.dependOn(&installCapi.step);
+    capiStep.dependOn(&installHeader.step);
+
     const modTests = b.addTest(.{
         .root_module = mod,
     });
@@ -39,7 +60,13 @@ pub fn build(b: *std.Build) void {
     });
     const runExeTests = b.addRunArtifact(exeTests);
 
+    const capiTests = b.addTest(.{
+        .root_module = capiMod,
+    });
+    const runCapiTests = b.addRunArtifact(capiTests);
+
     const testStep = b.step("test", "Run tests");
     testStep.dependOn(&runModTests.step);
     testStep.dependOn(&runExeTests.step);
+    testStep.dependOn(&runCapiTests.step);
 }

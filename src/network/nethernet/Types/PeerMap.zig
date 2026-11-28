@@ -48,25 +48,28 @@ pub const PeerMap = struct {
         return peer;
     }
 
-    /// Returns the Peer ID of the old peer if this session already exists.
+    /// Returns the old peer if this session already existed.
     pub fn put(
         self: *PeerMap,
         rtcPeerId: rtc.PeerId,
         remoteId: u64,
         connectionId: u64,
         address: ?std.Io.net.IpAddress,
-    ) !?rtc.PeerId {
+    ) !?NetherNetPeer {
         self.lastPeer = null;
         const session: SessionKey = .{ .remoteId = remoteId, .connectionId = connectionId };
-        const replaced = self.bySession.get(session);
+        const replacedId = self.bySession.get(session);
 
-        if (replaced != rtcPeerId) {
+        if (replacedId != rtcPeerId) {
             if (self.byRtcId.contains(rtcPeerId)) return error.DuplicateRtcPeer;
             try self.byRtcId.ensureUnusedCapacity(self.allocator, 1);
         }
 
-        if (replaced == null) try self.bySession.ensureUnusedCapacity(self.allocator, 1);
-        if (replaced) |oldId| _ = self.byRtcId.remove(oldId);
+        if (replacedId == null) try self.bySession.ensureUnusedCapacity(self.allocator, 1);
+        const replaced = if (replacedId) |oldId|
+            if (self.byRtcId.fetchRemove(oldId)) |kv| kv.value else null
+        else
+            null;
 
         self.byRtcId.putAssumeCapacityNoClobber(rtcPeerId, .{
             .rtcPeerId = rtcPeerId,
@@ -79,16 +82,16 @@ pub const PeerMap = struct {
         return replaced;
     }
 
-    pub fn removeBySession(self: *PeerMap, remoteId: u64, connectionId: u64) ?rtc.PeerId {
+    pub fn removeBySession(self: *PeerMap, remoteId: u64, connectionId: u64) ?NetherNetPeer {
         self.lastPeer = null;
         const removed = self.bySession.fetchRemove(.{ .remoteId = remoteId, .connectionId = connectionId }) orelse return null;
-        _ = self.byRtcId.remove(removed.value);
-        return removed.value;
+        return if (self.byRtcId.fetchRemove(removed.value)) |kv| kv.value else null;
     }
 
-    pub fn removeByRtcId(self: *PeerMap, rtcPeerId: rtc.PeerId) void {
+    pub fn removeByRtcId(self: *PeerMap, rtcPeerId: rtc.PeerId) ?NetherNetPeer {
         self.lastPeer = null;
-        const removed = self.byRtcId.fetchRemove(rtcPeerId) orelse return;
+        const removed = self.byRtcId.fetchRemove(rtcPeerId) orelse return null;
         _ = self.bySession.remove(.{ .remoteId = removed.value.remoteId, .connectionId = removed.value.connectionId });
+        return removed.value;
     }
 };
