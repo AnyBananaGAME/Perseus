@@ -87,6 +87,7 @@ pub const HttpSignaling = struct {
             }) catch |err| {
                 _ = self.activeRequests.fetchSub(1, .release);
                 stream.close(self.io);
+                if (err == error.ConcurrencyUnavailable) continue;
                 return err;
             };
         }

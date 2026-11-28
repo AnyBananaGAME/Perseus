@@ -78,6 +78,10 @@ pub const PerseusSlice = extern struct {
 
 pub const NetherNetHandle = struct {
     threaded: std.Io.Threaded,
+    lifecycle: std.Io.Mutex = .init,
+    listenerDone: std.Io.Condition = .init,
+    started: bool = false,
+    listening: bool = false,
     nn: NetherNet,
     name: []u8,
     version: []u8,
@@ -175,7 +179,7 @@ fn stateTrampoline(
     const handle: *NetherNetHandle = @ptrCast(@alignCast(context orelse return));
     const cb = handle.stateCallback.load(.acquire) orelse return;
     const userData = handle.stateUserData.load(.acquire);
-    cb(remoteId, connectionId, @intFromEnum(event), userData);
+    cb(remoteId, connectionId, @backingInt(event), userData);
 }
 
 pub export fn perseus_nethernet_create(
@@ -225,6 +229,10 @@ pub export fn perseus_nethernet_create(
     handle.keyPath = dupeOptionalCString(opts.tls_private_key_path) catch return @backingInt(Status.out_of_memory);
     errdefer if (handle.keyPath) |p| allocator.free(p);
 
+    handle.lifecycle = .init;
+    handle.listenerDone = .init;
+    handle.started = false;
+    handle.listening = false;
     handle.callback = .init(null);
     handle.userData = .init(null);
     handle.stateCallback = .init(null);
@@ -270,8 +278,12 @@ pub export fn perseus_nethernet_create(
 
 pub export fn perseus_nethernet_destroy(handle: ?*NetherNetHandle) callconv(.c) void {
     const h = handle orelse return;
-    h.callback.store(null, .release);
-    h.stateCallback.store(null, .release);
+    const io = h.threaded.io();
+    h.lifecycle.lockUncancelable(io);
+    h.started = true;
+    h.nn.stop();
+    while (h.listening) h.listenerDone.waitUncancelable(io, &h.lifecycle);
+    h.lifecycle.unlock(io);
     h.nn.deinit();
     h.threaded.deinit();
     h.freeOwnedStrings();
@@ -284,6 +296,11 @@ pub export fn perseus_nethernet_set_data_callback(
     user_data: ?*anyopaque,
 ) callconv(.c) i32 {
     const h = handle orelse return @backingInt(Status.invalid_argument);
+
+    const io = h.threaded.io();
+    h.lifecycle.lockUncancelable(io);
+    defer h.lifecycle.unlock(io);
+    if (h.started) return @backingInt(Status.invalid_argument);
 
     h.userData.store(user_data, .release);
     h.callback.store(callback, .release);
@@ -304,6 +321,11 @@ pub export fn perseus_nethernet_set_state_callback(
 ) callconv(.c) i32 {
     const h = handle orelse return @backingInt(Status.invalid_argument);
 
+    const io = h.threaded.io();
+    h.lifecycle.lockUncancelable(io);
+    defer h.lifecycle.unlock(io);
+    if (h.started) return @backingInt(Status.invalid_argument);
+
     h.stateUserData.store(user_data, .release);
     h.stateCallback.store(callback, .release);
 
@@ -318,6 +340,22 @@ pub export fn perseus_nethernet_set_state_callback(
 
 pub export fn perseus_nethernet_listen(handle: ?*NetherNetHandle) callconv(.c) i32 {
     const h = handle orelse return @backingInt(Status.invalid_argument);
+    const io = h.threaded.io();
+    h.lifecycle.lockUncancelable(io);
+    if (h.started) {
+        h.lifecycle.unlock(io);
+        return @backingInt(Status.invalid_argument);
+    }
+    h.started = true;
+    h.listening = true;
+    h.lifecycle.unlock(io);
+    defer {
+        h.lifecycle.lockUncancelable(io);
+        h.listening = false;
+        h.listenerDone.signal(io);
+        h.lifecycle.unlock(io);
+    }
+
     h.nn.listen() catch |err| return mapError(err);
     return @backingInt(Status.ok);
 }
@@ -605,6 +643,11 @@ test "C API handles full WebRTC DataChannel echo through C callback, send, and s
         try io.sleep(.fromMilliseconds(10), .awake);
     }
     try std.testing.expect(clientState.opened.load(.acquire) >= 1);
+
+    const invalid = @backingInt(Status.invalid_argument);
+    try std.testing.expectEqual(invalid, perseus_nethernet_listen(handle));
+    try std.testing.expectEqual(invalid, perseus_nethernet_set_data_callback(handle, null, null));
+    try std.testing.expectEqual(invalid, perseus_nethernet_set_state_callback(handle, null, null));
 
     try client.send(req.peerId, stream, "\x00first", true);
     try client.send(req.peerId, stream, "\x00second", true);

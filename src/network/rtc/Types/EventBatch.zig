@@ -10,6 +10,7 @@ pub const EventBatch = struct {
     datagram: []const u8 = &.{},
     items: [16]PendingEvent = undefined,
     count: usize = 0,
+    failed: bool = false,
     inlineBuf: []u8 = &.{},
     inlineUsed: usize = 0,
 
@@ -21,6 +22,7 @@ pub const EventBatch = struct {
             }
         }
         self.count = 0;
+        self.failed = false;
         self.inlineUsed = 0;
     }
 
@@ -36,7 +38,11 @@ pub const EventBatch = struct {
 
     pub fn capture(context: ?*anyopaque, event: PeerEvent) void {
         const batch: *EventBatch = @ptrCast(@alignCast(context.?));
-        if (batch.count >= batch.items.len) return;
+        if (batch.failed) return;
+        if (batch.count >= batch.items.len) {
+            batch.failed = true;
+            return;
+        }
         batch.items[batch.count] = switch (event) {
             .connected => .connected,
             .disconnected => .disconnected,
@@ -63,7 +69,10 @@ pub const EventBatch = struct {
                     } };
                 }
 
-                const duped = batch.allocator.dupe(u8, m.data) catch return;
+                const duped = batch.allocator.dupe(u8, m.data) catch {
+                    batch.failed = true;
+                    return;
+                };
                 break :blk .{ .channelMessage = .{
                     .channel = m.channel.*,
                     .data = duped,
@@ -77,6 +86,10 @@ pub const EventBatch = struct {
 
     pub fn flush(self: *const EventBatch, callback: ?EventCallback, ctx: ?*anyopaque, peerId: PeerId) void {
         const cb = callback orelse return;
+        if (self.failed) {
+            cb(ctx, peerId, .disconnected);
+            return;
+        }
         for (self.items[0..self.count]) |*item| {
             switch (item.*) {
                 .connected => cb(ctx, peerId, .connected),

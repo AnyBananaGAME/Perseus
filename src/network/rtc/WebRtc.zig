@@ -424,6 +424,7 @@ pub const WebRtc = struct {
                         &batch,
                     ) catch {};
 
+                    if (batch.failed) slot.peer.close(TxBatch.capture, &txBatch);
                     self.syncAddrLocked(idx);
                     if (slot.peer.state == .Closed or slot.peer.state == .Failed) {
                         self.releaseSlot(idx);
@@ -479,6 +480,7 @@ pub const WebRtc = struct {
                 &batch,
             ) catch {};
 
+            if (batch.failed) slot.peer.close(TxBatch.capture, txBatch);
             self.syncAddrLocked(slotIdx);
             if (slot.peer.state == .Closed or slot.peer.state == .Failed) {
                 self.releaseSlot(slotIdx);
@@ -895,10 +897,12 @@ test "EventBatch copies transient messages" {
 
     const Check = struct {
         matched: bool = false,
+        disconnected: bool = false,
         fn cb(ctx: ?*anyopaque, _: PeerId, ev: PeerEvent) void {
             const self: *@This() = @ptrCast(@alignCast(ctx.?));
             switch (ev) {
                 .channelMessage => |m| self.matched = std.mem.eql(u8, m.data, "hello"),
+                .disconnected => self.disconnected = true,
                 else => {},
             }
         }
@@ -907,4 +911,12 @@ test "EventBatch copies transient messages" {
     var check: Check = .{};
     batch.flush(Check.cb, &check, 1);
     try std.testing.expect(check.matched);
+
+    while (batch.count < batch.items.len) EventBatch.capture(&batch, .connected);
+    EventBatch.capture(&batch, .connected);
+
+    check = .{};
+    batch.flush(Check.cb, &check, 1);
+    try std.testing.expect(check.disconnected);
+    try std.testing.expect(!check.matched);
 }
