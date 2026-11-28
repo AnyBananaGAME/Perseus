@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const net = std.Io.net;
 
 const Certificate = @import("./Types/Certificate.zig").Certificate;
@@ -49,6 +50,21 @@ pub const WebRtc = struct {
             .protocol = .udp,
         });
         errdefer socket.close(io);
+
+        // All peers share this socket, so their UDP bursts can arrive together.
+        if (builtin.os.tag == .windows) {
+            const win = std.os.windows;
+            const result = try io.operate(.{ .device_io_control = .{
+                .file = .{ .handle = socket.handle, .flags = .{ .nonblocking = false } },
+                .code = win.IOCTL.AFD.SET_INFORMATION,
+                .in = std.mem.asBytes(&win.AFD.INFORMATION{
+                    .InformationType = .RECEIVE_WINDOW_SIZE,
+                    .Information = .{ .Ulong = 1024 * 1024 },
+                }),
+            } });
+            if (result.device_io_control.u.Status != .SUCCESS)
+                std.log.debug("UDP receive window: {t}", .{result.device_io_control.u.Status});
+        }
 
         var cert = try Certificate.generate(io);
         errdefer cert.deinit();
