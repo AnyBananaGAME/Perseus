@@ -81,6 +81,11 @@ pub const LanDiscovery = struct {
                     if (packet.senderId == networkId) continue;
 
                     const target = replyAddress(nethernet, message.from, self.localPort());
+                    if (packet.ack) |ack| {
+                        if (ack.recipientId == networkId and ack.senderId != networkId and ack.senderId != 0) {
+                            self.sendAck(target, networkId, ack.senderId, ack.token, ack.seq) catch {};
+                        }
+                    }
                     nethernet.handleSignal(packet, target);
                 },
                 else => {},
@@ -147,6 +152,29 @@ pub const LanDiscovery = struct {
         }, &buffer);
     }
 
+    pub fn sendAck(
+        self: *const LanDiscovery,
+        destination: net.IpAddress,
+        networkId: u64,
+        remoteId: u64,
+        token: u64,
+        seq: u64,
+    ) !void {
+        var buffer: [80]u8 = undefined;
+        try self.send(destination, .{
+            .typ = .Ack,
+            .senderId = networkId,
+            .recipientId = remoteId,
+            .data = &.{},
+            .ack = .{
+                .senderId = networkId,
+                .recipientId = remoteId,
+                .token = token,
+                .seq = seq,
+            },
+        }, &buffer);
+    }
+
     const maxDeclaredMessageData: usize = 1140;
 
     pub fn encode(self: *const LanDiscovery, packet: DiscoveryPacket, buffer: []u8) ![]u8 {
@@ -161,6 +189,7 @@ pub const LanDiscovery = struct {
             .Request => 20,
             .Response => 24 + packet.data.len * 2,
             .Message => 32 + packet.data.len,
+            .Ack => 44,
             else => return error.InvalidPacketType,
         };
         const declaredLength: usize = switch (packet.typ) {
@@ -177,7 +206,7 @@ pub const LanDiscovery = struct {
         try stream.writeU16(@intCast(declaredLength), .little);
         try stream.writeU16(@backingInt(packet.typ), .little);
         try stream.writeU64(packet.senderId, .little);
-        try stream.writeU64(0, .little);
+        try stream.writeU64(if (packet.typ == .Ack) 1 else 0, .little);
 
         switch (packet.typ) {
             .Request => {},
@@ -198,6 +227,12 @@ pub const LanDiscovery = struct {
                     @memmove(target, packet.data);
                 }
                 stream.offset += packet.data.len;
+            },
+            .Ack => {
+                const ack = packet.ack orelse return error.InvalidPacket;
+                try stream.writeU64(packet.recipientId, .little);
+                try stream.writeU64(ack.token, .little);
+                try stream.writeU64(ack.seq, .little);
             },
             else => unreachable,
         }
@@ -238,8 +273,13 @@ pub const LanDiscovery = struct {
         if (declaredLen < 20 or stream.bytes.len < declaredLen) return null;
 
         const rawTyp = try stream.readU16(.little);
-        if (rawTyp == 3) {
+        if (rawTyp == @backingInt(DiscoveryPacketType.Reliable)) {
             if (messageLength < 44) return null;
+            const outerSenderId = try stream.readU64(.little);
+            _ = try stream.readU64(.little);
+            const outerRecipientId = try stream.readU64(.little);
+            const token = try stream.readU64(.little);
+            const seq = try stream.readU64(.little);
             const innerBytes = data[44..messageLength];
             if (innerBytes.len < 32) return null;
 
@@ -263,12 +303,39 @@ pub const LanDiscovery = struct {
                 .senderId = innerSenderId,
                 .recipientId = messageRecipientId,
                 .data = try innerStream.readBytes(remaining),
+                .ack = .{
+                    .senderId = outerSenderId,
+                    .recipientId = outerRecipientId,
+                    .token = token,
+                    .seq = seq,
+                },
             };
         }
 
-        const typ: DiscoveryPacketType = @fromBackingInt(rawTyp);
-        if (@backingInt(typ) > @backingInt(DiscoveryPacketType.Message)) return null;
+        if (rawTyp == @backingInt(DiscoveryPacketType.Ack)) {
+            if (messageLength < 44) return null;
+            const senderId = try stream.readU64(.little);
+            _ = try stream.readU64(.little);
+            const recipientId = try stream.readU64(.little);
+            const token = try stream.readU64(.little);
+            const seq = try stream.readU64(.little);
+            return .{
+                .typ = .Ack,
+                .senderId = senderId,
+                .recipientId = recipientId,
+                .data = &.{},
+                .ack = .{
+                    .senderId = senderId,
+                    .recipientId = recipientId,
+                    .token = token,
+                    .seq = seq,
+                },
+            };
+        }
 
+        if (rawTyp > @backingInt(DiscoveryPacketType.Ack)) return null;
+
+        const typ: DiscoveryPacketType = @fromBackingInt(rawTyp);
         const senderId = try stream.readU64(.little);
         const recipientId = try stream.readU64(.little);
 
@@ -470,4 +537,48 @@ test "LanDiscovery unwraps Bedrock Preview packet type 3" {
     try std.testing.expectEqual(@as(u64, 1762829998740992769), decoded.senderId);
     try std.testing.expectEqual(@as(u64, 1), decoded.recipientId);
     try std.testing.expectEqualStrings(payload, decoded.data);
+    const ack = decoded.ack.?;
+    try std.testing.expectEqual(@as(u64, 1762829998740992769), ack.senderId);
+    try std.testing.expectEqual(@as(u64, 1), ack.recipientId);
+    try std.testing.expectEqual(@as(u64, 0xaa0bdad0c72a1329), ack.token);
+    try std.testing.expectEqual(@as(u64, 2), ack.seq);
+}
+
+test "LanDiscovery encodes and decodes Bedrock Preview packet type 4 Ack" {
+    const io = std.testing.io;
+    var lan = try LanDiscovery.init(io, .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } });
+    defer lan.deinit();
+
+    var wire: [80]u8 = undefined;
+    const encoded = try lan.encode(.{
+        .typ = .Ack,
+        .senderId = 15226641927100354484,
+        .recipientId = 2363924020140226487,
+        .data = &.{},
+        .ack = .{
+            .senderId = 15226641927100354484,
+            .recipientId = 2363924020140226487,
+            .token = 0x11ade53cbfd8109b,
+            .seq = 1,
+        },
+    }, &wire);
+    try std.testing.expectEqual(@as(usize, 80), encoded.len);
+
+    var decrypted: [48]u8 = encoded[32..80].*;
+    LanDiscovery.decryptBlocks(&lan.decCtx, &decrypted);
+    var expectedPlain: [44]u8 = undefined;
+    _ = try std.fmt.hexToBytes(
+        &expectedPlain,
+        "2c000400b4cfe29228e64fd30100000000000000b7b778285f58ce209b10d8bf3ce5ad110100000000000000",
+    );
+    try std.testing.expectEqualSlices(u8, &expectedPlain, decrypted[0..44]);
+    try std.testing.expectEqualSlices(u8, &.{ 4, 4, 4, 4 }, decrypted[44..48]);
+
+    const decoded = (try lan.decode(encoded)).?;
+    try std.testing.expectEqual(DiscoveryPacketType.Ack, decoded.typ);
+    try std.testing.expectEqual(@as(u64, 15226641927100354484), decoded.senderId);
+    try std.testing.expectEqual(@as(u64, 2363924020140226487), decoded.recipientId);
+    const ack = decoded.ack.?;
+    try std.testing.expectEqual(@as(u64, 0x11ade53cbfd8109b), ack.token);
+    try std.testing.expectEqual(@as(u64, 1), ack.seq);
 }
