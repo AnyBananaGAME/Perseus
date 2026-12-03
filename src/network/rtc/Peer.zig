@@ -153,6 +153,14 @@ pub const Peer = struct {
         }
         if (self.state == .New) self.state = .Connecting;
 
+        return self.writeAnswer(localCandidates, answerOut);
+    }
+
+    pub fn writeAnswer(
+        self: *const Peer,
+        localCandidates: []const IceCandidate,
+        answerOut: []u8,
+    ) ![]const u8 {
         return Sdp.writeAnswer(
             self.sessionId,
             self.ice.localUfrag(),

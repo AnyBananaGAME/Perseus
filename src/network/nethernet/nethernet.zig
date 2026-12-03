@@ -91,8 +91,7 @@ pub const NetherNet = struct {
         });
         try pending.concurrent(.stopped, std.Io.Event.wait, .{ &self.stopped, self.io });
 
-        const result = try pending.await();
-        return switch (result) {
+        return switch (try pending.await()) {
             .rtc => |res| res,
             .http => |res| res,
             .lan => |res| res,
@@ -180,9 +179,10 @@ pub const NetherNet = struct {
     }
 
     pub fn handleSignal(self: *NetherNet, packet: DiscoveryPacket, address: net.IpAddress) void {
-        if (packet.senderId == 0 or packet.senderId == self.networkId or
-            packet.recipientId != self.networkId or std.mem.eql(u8, packet.data, "Ping"))
+        if (packet.senderId == 0 or packet.senderId == self.networkId or std.mem.eql(u8, packet.data, "Ping"))
             return;
+
+        if (packet.recipientId != self.networkId) return;
 
         const signal = NethernetSignal.fromString(packet.data) catch return;
 
@@ -228,7 +228,7 @@ pub const NetherNet = struct {
         offer: []const u8,
         output: []u8,
     ) ![]const u8 {
-        _, const answer = try self.acceptOffer(remoteId, connectionId, null, offer, output);
+        _, const answer = try self.acceptOffer(remoteId, connectionId, null, offer, true, output);
         return answer;
     }
 
@@ -238,6 +238,7 @@ pub const NetherNet = struct {
         connectionId: u64,
         address: ?net.IpAddress,
         offer: []const u8,
+        signIdentity: bool,
         output: []u8,
     ) !struct { rtc.PeerId, []const u8 } {
         if (offer.len == 0 or std.mem.indexOfScalar(u8, offer, 0) != null or
@@ -248,8 +249,12 @@ pub const NetherNet = struct {
         const accepted = try self.webrtc.acceptOffer(offer, &rawAnswer);
         errdefer self.webrtc.closePeer(accepted.peerId);
 
-        const answer = self.identity.addAssertion(accepted.answer, output) catch {
-            return error.IdentityAssertionFailed;
+        const answer = if (signIdentity)
+            self.identity.addAssertion(accepted.answer, output) catch return error.IdentityAssertionFailed
+        else blk: {
+            if (accepted.answer.len > output.len) return error.BufferTooSmall;
+            @memcpy(output[0..accepted.answer.len], accepted.answer);
+            break :blk output[0..accepted.answer.len];
         };
 
         const replaced = blk: {
@@ -275,7 +280,22 @@ pub const NetherNet = struct {
         offer: []const u8,
     ) !void {
         var answerBuffer: [24 * 1024]u8 = undefined;
-        const peerId, const answer = try self.acceptOffer(remoteId, connectionId, address, offer, &answerBuffer);
+        const existingPeerId = blk: {
+            self.peers.mutex.lockUncancelable(self.io);
+            defer self.peers.mutex.unlock(self.io);
+            const peer = self.peers.find(remoteId, connectionId) orelse break :blk null;
+            break :blk peer.rtcPeerId;
+        };
+
+        if (existingPeerId) |existingId| {
+            if (try self.webrtc.existingAnswer(existingId, &answerBuffer)) |existing| {
+                if (existing.started) return;
+                try self.sendLanAnswer(remoteId, connectionId, address, existing.answer);
+                return;
+            }
+        }
+
+        const peerId, const answer = try self.acceptOffer(remoteId, connectionId, address, offer, false, &answerBuffer);
         errdefer {
             self.peers.mutex.lockUncancelable(self.io);
             _ = self.peers.removeByRtcId(peerId);
@@ -283,6 +303,16 @@ pub const NetherNet = struct {
             self.webrtc.closePeer(peerId);
         }
 
+        try self.sendLanAnswer(remoteId, connectionId, address, answer);
+    }
+
+    fn sendLanAnswer(
+        self: *NetherNet,
+        remoteId: u64,
+        connectionId: u64,
+        address: net.IpAddress,
+        answer: []const u8,
+    ) !void {
         try self.lan.sendSignal(
             self.networkId,
             remoteId,
@@ -336,7 +366,6 @@ pub const NetherNet = struct {
             },
             .channelOpen => |channel| {
                 const kind = NetherNetDataChannel.fromLabel(channel.label()) orelse return;
-
                 var notifyConnected = false;
                 var remoteId: u64 = 0;
                 var connectionId: u64 = 0;
@@ -672,7 +701,7 @@ test "NetherNet end-to-end HTTPS signaling, LAN discovery, and bidirectional Dat
             const sig = try NethernetSignal.fromString(pkt.data);
             if (sig.typ == .ConnectResponse) {
                 try std.testing.expectEqual(@as(u64, 55555), sig.connectionId);
-                try std.testing.expect(std.mem.indexOf(u8, sig.data, "a=identity:") != null);
+                try std.testing.expect(std.mem.indexOf(u8, sig.data, "a=identity:") == null);
                 try lanClientRtc.acceptAnswer(lanOffer.peerId, sig.data);
                 gotResponse = true;
             }
@@ -695,6 +724,24 @@ test "NetherNet end-to-end HTTPS signaling, LAN discovery, and bidirectional Dat
         }
         try std.testing.expectEqual(@as(usize, 1), lanClientState.opened.load(.acquire));
 
+        try lanClientRtc.send(lanOffer.peerId, lanReliable, "\x00hello-reliable", true);
+        waits = 0;
+        while (waits < 200 and !lanClientState.gotReliable.load(.acquire)) : (waits += 1) {
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
+        try std.testing.expect(lanClientState.gotReliable.load(.acquire));
+
+        try lanSocket.sendSignal(
+            888888,
+            123456789,
+            55555,
+            nn.lan.socket.address,
+            .ConnectRequest,
+            lanOffer.offer,
+        );
+        try io.sleep(.fromMilliseconds(30), .awake);
+
+        lanClientState.gotReliable.store(false, .release);
         try lanClientRtc.send(lanOffer.peerId, lanReliable, "\x00hello-reliable", true);
         waits = 0;
         while (waits < 200 and !lanClientState.gotReliable.load(.acquire)) : (waits += 1) {

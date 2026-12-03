@@ -235,6 +235,35 @@ pub const WebRtc = struct {
         return .{ .peerId = peerId, .answer = answer };
     }
 
+    pub const ExistingAnswer = struct {
+        started: bool,
+        answer: []const u8,
+    };
+
+    pub fn existingAnswer(
+        self: *WebRtc,
+        peerId: PeerId,
+        answerOut: []u8,
+    ) !?ExistingAnswer {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const slot = self.findSlotById(peerId) orelse return null;
+        if (slot.peer.state == .Closed or slot.peer.state == .Failed) return null;
+
+        const started = slot.peer.ice.state == .Connected or
+            slot.peer.ice.lastRecvNs != 0 or
+            slot.peer.dtlsStarted or
+            slot.peer.sctpStarted or
+            slot.peer.state == .Connected;
+        if (started) {
+            return .{ .started = true, .answer = &.{} };
+        }
+
+        const answer = try slot.peer.writeAnswer(self.localCandidates(), answerOut);
+        return .{ .started = false, .answer = answer };
+    }
+
     pub fn acceptAnswer(self: *WebRtc, peerId: PeerId, answerSdp: []const u8) !void {
         var txBatch: TxBatch = .{ .rtc = self };
 

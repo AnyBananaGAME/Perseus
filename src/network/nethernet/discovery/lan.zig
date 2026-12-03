@@ -147,6 +147,8 @@ pub const LanDiscovery = struct {
         }, &buffer);
     }
 
+    const maxDeclaredMessageData: usize = 1140;
+
     pub fn encode(self: *const LanDiscovery, packet: DiscoveryPacket, buffer: []u8) ![]u8 {
         if (packet.typ == .Response and
             packet.data.len > @as(usize, std.math.maxInt(u16) - 24) / 2)
@@ -161,6 +163,10 @@ pub const LanDiscovery = struct {
             .Message => 32 + packet.data.len,
             else => return error.InvalidPacketType,
         };
+        const declaredLength: usize = switch (packet.typ) {
+            .Message => 32 + @min(packet.data.len, maxDeclaredMessageData),
+            else => length,
+        };
 
         const padded = length + 16 - (length % 16);
         const datagramLength = 32 + padded;
@@ -168,7 +174,7 @@ pub const LanDiscovery = struct {
         if (buffer.len < datagramLength) return error.BufferTooSmall;
 
         var stream = BinaryStream.init(buffer[32 .. 32 + length], 0);
-        try stream.writeU16(@intCast(length), .little);
+        try stream.writeU16(@intCast(declaredLength), .little);
         try stream.writeU16(@backingInt(packet.typ), .little);
         try stream.writeU64(packet.senderId, .little);
         try stream.writeU64(0, .little);
@@ -186,7 +192,7 @@ pub const LanDiscovery = struct {
             },
             .Message => {
                 try stream.writeU64(packet.recipientId, .little);
-                try stream.writeU32(@intCast(packet.data.len), .little);
+                try stream.writeU32(@intCast(@min(packet.data.len, maxDeclaredMessageData)), .little);
                 const target = stream.bytes[stream.offset..][0..packet.data.len];
                 if (target.ptr != packet.data.ptr) {
                     @memmove(target, packet.data);
@@ -204,15 +210,13 @@ pub const LanDiscovery = struct {
     }
 
     pub fn decode(self: *const LanDiscovery, datagram: []u8) !?DiscoveryPacket {
-        if (datagram.len < 48 or (datagram.len - 32) % 16 != 0)
-            return null;
+        if (datagram.len < 48 or (datagram.len - 32) % 16 != 0) return null;
 
         const data = datagram[32..];
         decryptBlocks(&self.decCtx, data);
 
         const padding: usize = data[data.len - 1];
-        if (padding == 0 or padding > 16 or padding > data.len)
-            return null;
+        if (padding == 0 or padding > 16 or padding > data.len) return null;
 
         const messageLength = data.len - padding;
         for (data[messageLength..]) |byte| {
@@ -225,15 +229,45 @@ pub const LanDiscovery = struct {
             [HmacSha256.mac_length]u8,
             mac,
             datagram[0..HmacSha256.mac_length].*,
-        ))
-            return null;
+        )) return null;
+
+        if (messageLength < 20) return null;
 
         var stream = BinaryStream.init(data[0..messageLength], 0);
-        if (try stream.readU16(.little) != stream.bytes.len) return null;
+        const declaredLen = try stream.readU16(.little);
+        if (declaredLen < 20 or stream.bytes.len < declaredLen) return null;
 
-        const typ: DiscoveryPacketType = @fromBackingInt(try stream.readU16(.little));
-        if (@backingInt(typ) > @backingInt(DiscoveryPacketType.Message))
-            return null;
+        const rawTyp = try stream.readU16(.little);
+        if (rawTyp == 3) {
+            if (messageLength < 44) return null;
+            const innerBytes = data[44..messageLength];
+            if (innerBytes.len < 32) return null;
+
+            var innerStream = BinaryStream.init(innerBytes, 0);
+            const innerLen = try innerStream.readU16(.little);
+            const innerTyp = try innerStream.readU16(.little);
+            const innerSenderId = try innerStream.readU64(.little);
+            _ = try innerStream.readU64(.little);
+
+            if (innerTyp != @backingInt(DiscoveryPacketType.Message) or innerLen < 32 or innerBytes.len < innerLen) {
+                return null;
+            }
+
+            const messageRecipientId = try innerStream.readU64(.little);
+            const payloadLen = try innerStream.readU32(.little);
+            const remaining = innerStream.bytes[innerStream.offset..].len;
+            if (remaining < payloadLen) return null;
+
+            return .{
+                .typ = .Message,
+                .senderId = innerSenderId,
+                .recipientId = messageRecipientId,
+                .data = try innerStream.readBytes(remaining),
+            };
+        }
+
+        const typ: DiscoveryPacketType = @fromBackingInt(rawTyp);
+        if (@backingInt(typ) > @backingInt(DiscoveryPacketType.Message)) return null;
 
         const senderId = try stream.readU64(.little);
         const recipientId = try stream.readU64(.little);
@@ -247,16 +281,14 @@ pub const LanDiscovery = struct {
             },
             .Response => blk: {
                 const length = try stream.readU32(.little);
-                if (length != stream.bytes[stream.offset..].len or length % 2 != 0)
-                    return null;
+                const remaining = stream.bytes[stream.offset..].len;
+                if (length != remaining or length % 2 != 0) return null;
 
                 const packetData = try stream.readBytes(length);
                 const decoded = std.fmt.hexToBytes(
                     packetData[0 .. packetData.len / 2],
                     packetData,
-                ) catch {
-                    return null;
-                };
+                ) catch return null;
 
                 break :blk .{
                     .typ = typ,
@@ -266,16 +298,17 @@ pub const LanDiscovery = struct {
                 };
             },
             .Message => blk: {
+                if (stream.bytes[stream.offset..].len < 12) return null;
                 const messageRecipientId = try stream.readU64(.little);
                 const length = try stream.readU32(.little);
-                if (length != stream.bytes[stream.offset..].len)
-                    return null;
+                const remaining = stream.bytes[stream.offset..].len;
+                if (remaining < length) return null;
 
                 break :blk .{
                     .typ = typ,
                     .senderId = senderId,
                     .recipientId = messageRecipientId,
-                    .data = try stream.readBytes(length),
+                    .data = try stream.readBytes(remaining),
                 };
             },
             else => unreachable,
@@ -384,4 +417,57 @@ test "LanDiscovery encode and decode round-trips Request, Response, and Message"
     }, &buffer);
     msgWire2[0] ^= 0xff;
     try std.testing.expect((try lan.decode(msgWire2)) == null);
+
+    var largePayload: [1500]u8 = undefined;
+    @memset(&largePayload, 'A');
+    var largeBuf: [4096]u8 = undefined;
+    const largeWire = try lan.encode(.{
+        .typ = .Message,
+        .senderId = 55,
+        .recipientId = 99,
+        .data = &largePayload,
+    }, &largeBuf);
+    const largeMsg = (try lan.decode(largeWire)).?;
+    try std.testing.expectEqual(DiscoveryPacketType.Message, largeMsg.typ);
+    try std.testing.expectEqualStrings(&largePayload, largeMsg.data);
+}
+
+test "LanDiscovery unwraps Bedrock Preview packet type 3" {
+    const io = std.testing.io;
+    var lan = try LanDiscovery.init(io, .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 0 } });
+    defer lan.deinit();
+
+    const payload = "CONNECTREQUEST 12345 v=0\r\n";
+    const innerLen: usize = 32 + payload.len;
+    const outerLen: usize = 44 + innerLen;
+    const padded = outerLen + 16 - (outerLen % 16);
+
+    var wire: [512]u8 = undefined;
+    var stream = BinaryStream.init(wire[32 .. 32 + outerLen], 0);
+    try stream.writeU16(@intCast(outerLen), .little);
+    try stream.writeU16(3, .little);
+    try stream.writeU64(1762829998740992769, .little);
+    try stream.writeU64(1, .little);
+    try stream.writeU64(1, .little);
+    try stream.writeU64(0xaa0bdad0c72a1329, .little);
+    try stream.writeU64(2, .little);
+    try stream.writeU16(@intCast(innerLen), .little);
+    try stream.writeU16(2, .little);
+    try stream.writeU64(1762829998740992769, .little);
+    try stream.writeU64(1, .little);
+    try stream.writeU64(1, .little);
+    try stream.writeU32(@intCast(payload.len), .little);
+    @memcpy(stream.bytes[stream.offset..][0..payload.len], payload);
+    stream.offset += payload.len;
+
+    const encPayload = wire[32 .. 32 + padded];
+    @memset(encPayload[outerLen..], @intCast(padded - outerLen));
+    HmacSha256.create(wire[0..32], encPayload[0..outerLen], &lan.key);
+    LanDiscovery.encryptBlocks(&lan.encCtx, encPayload);
+
+    const decoded = (try lan.decode(wire[0 .. 32 + padded])).?;
+    try std.testing.expectEqual(DiscoveryPacketType.Message, decoded.typ);
+    try std.testing.expectEqual(@as(u64, 1762829998740992769), decoded.senderId);
+    try std.testing.expectEqual(@as(u64, 1), decoded.recipientId);
+    try std.testing.expectEqualStrings(payload, decoded.data);
 }
