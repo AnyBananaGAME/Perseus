@@ -15,8 +15,6 @@ const ServerAdvertisement = @import("../Types/ServerAdvertisement.zig").ServerAd
 const DiscoveryPacketType = @import("../enums/DiscoveryPacketType.zig").DiscoveryPacketType;
 const DiscoveryPacket = @import("../packets/DiscoveryPacket.zig").DiscoveryPacket;
 
-const hexUpper = "0123456789ABCDEF";
-
 pub const LanDiscovery = struct {
     socket: Socket,
     io: Io,
@@ -175,68 +173,14 @@ pub const LanDiscovery = struct {
         }, &buffer);
     }
 
-    const maxDeclaredMessageData: usize = 1140;
-
     pub fn encode(self: *const LanDiscovery, packet: DiscoveryPacket, buffer: []u8) ![]u8 {
-        if (packet.typ == .Response and
-            packet.data.len > @as(usize, std.math.maxInt(u16) - 24) / 2)
-            return error.PacketTooLarge;
-        if (packet.typ == .Message and
-            packet.data.len > @as(usize, std.math.maxInt(u16) - 32))
-            return error.PacketTooLarge;
-
-        const length: usize = switch (packet.typ) {
-            .Request => 20,
-            .Response => 24 + packet.data.len * 2,
-            .Message => 32 + packet.data.len,
-            .Ack => 44,
-            else => return error.InvalidPacketType,
-        };
-        const declaredLength: usize = switch (packet.typ) {
-            .Message => 32 + @min(packet.data.len, maxDeclaredMessageData),
-            else => length,
-        };
-
+        const length = try packet.wireSize();
         const padded = length + 16 - (length % 16);
         const datagramLength = 32 + padded;
         if (datagramLength > 65507) return error.PacketTooLarge;
         if (buffer.len < datagramLength) return error.BufferTooSmall;
 
-        var stream = BinaryStream.init(buffer[32 .. 32 + length], 0);
-        try stream.writeU16(@intCast(declaredLength), .little);
-        try stream.writeU16(@backingInt(packet.typ), .little);
-        try stream.writeU64(packet.senderId, .little);
-        try stream.writeU64(if (packet.typ == .Ack) 1 else 0, .little);
-
-        switch (packet.typ) {
-            .Request => {},
-            .Response => {
-                try stream.writeU32(@intCast(packet.data.len * 2), .little);
-                const hexOut = stream.bytes[stream.offset..][0 .. packet.data.len * 2];
-                for (packet.data, 0..) |byte, i| {
-                    hexOut[i * 2] = hexUpper[byte >> 4];
-                    hexOut[i * 2 + 1] = hexUpper[byte & 0x0f];
-                }
-                stream.offset += packet.data.len * 2;
-            },
-            .Message => {
-                try stream.writeU64(packet.recipientId, .little);
-                try stream.writeU32(@intCast(@min(packet.data.len, maxDeclaredMessageData)), .little);
-                const target = stream.bytes[stream.offset..][0..packet.data.len];
-                if (target.ptr != packet.data.ptr) {
-                    @memmove(target, packet.data);
-                }
-                stream.offset += packet.data.len;
-            },
-            .Ack => {
-                const ack = packet.ack orelse return error.InvalidPacket;
-                try stream.writeU64(packet.recipientId, .little);
-                try stream.writeU64(ack.token, .little);
-                try stream.writeU64(ack.seq, .little);
-            },
-            else => unreachable,
-        }
-
+        try packet.write(buffer[32 .. 32 + length]);
         const payload = buffer[32 .. 32 + padded];
         @memset(payload[length..], @intCast(padded - length));
         HmacSha256.create(buffer[0..32], payload[0..length], &self.key);
@@ -266,120 +210,7 @@ pub const LanDiscovery = struct {
             datagram[0..HmacSha256.mac_length].*,
         )) return null;
 
-        if (messageLength < 20) return null;
-
-        var stream = BinaryStream.init(data[0..messageLength], 0);
-        const declaredLen = try stream.readU16(.little);
-        if (declaredLen < 20 or stream.bytes.len < declaredLen) return null;
-
-        const rawTyp = try stream.readU16(.little);
-        if (rawTyp == @backingInt(DiscoveryPacketType.Reliable)) {
-            if (messageLength < 44) return null;
-            const outerSenderId = try stream.readU64(.little);
-            _ = try stream.readU64(.little);
-            const outerRecipientId = try stream.readU64(.little);
-            const token = try stream.readU64(.little);
-            const seq = try stream.readU64(.little);
-            const innerBytes = data[44..messageLength];
-            if (innerBytes.len < 32) return null;
-
-            var innerStream = BinaryStream.init(innerBytes, 0);
-            const innerLen = try innerStream.readU16(.little);
-            const innerTyp = try innerStream.readU16(.little);
-            const innerSenderId = try innerStream.readU64(.little);
-            _ = try innerStream.readU64(.little);
-
-            if (innerTyp != @backingInt(DiscoveryPacketType.Message) or innerLen < 32 or innerBytes.len < innerLen) {
-                return null;
-            }
-
-            const messageRecipientId = try innerStream.readU64(.little);
-            const payloadLen = try innerStream.readU32(.little);
-            const remaining = innerStream.bytes[innerStream.offset..].len;
-            if (remaining < payloadLen) return null;
-
-            return .{
-                .typ = .Message,
-                .senderId = innerSenderId,
-                .recipientId = messageRecipientId,
-                .data = try innerStream.readBytes(remaining),
-                .ack = .{
-                    .senderId = outerSenderId,
-                    .recipientId = outerRecipientId,
-                    .token = token,
-                    .seq = seq,
-                },
-            };
-        }
-
-        if (rawTyp == @backingInt(DiscoveryPacketType.Ack)) {
-            if (messageLength < 44) return null;
-            const senderId = try stream.readU64(.little);
-            _ = try stream.readU64(.little);
-            const recipientId = try stream.readU64(.little);
-            const token = try stream.readU64(.little);
-            const seq = try stream.readU64(.little);
-            return .{
-                .typ = .Ack,
-                .senderId = senderId,
-                .recipientId = recipientId,
-                .data = &.{},
-                .ack = .{
-                    .senderId = senderId,
-                    .recipientId = recipientId,
-                    .token = token,
-                    .seq = seq,
-                },
-            };
-        }
-
-        if (rawTyp > @backingInt(DiscoveryPacketType.Ack)) return null;
-
-        const typ: DiscoveryPacketType = @fromBackingInt(rawTyp);
-        const senderId = try stream.readU64(.little);
-        const recipientId = try stream.readU64(.little);
-
-        return switch (typ) {
-            .Request => .{
-                .typ = typ,
-                .senderId = senderId,
-                .recipientId = recipientId,
-                .data = try stream.readBytes(stream.bytes[stream.offset..].len),
-            },
-            .Response => blk: {
-                const length = try stream.readU32(.little);
-                const remaining = stream.bytes[stream.offset..].len;
-                if (length != remaining or length % 2 != 0) return null;
-
-                const packetData = try stream.readBytes(length);
-                const decoded = std.fmt.hexToBytes(
-                    packetData[0 .. packetData.len / 2],
-                    packetData,
-                ) catch return null;
-
-                break :blk .{
-                    .typ = typ,
-                    .senderId = senderId,
-                    .recipientId = recipientId,
-                    .data = decoded,
-                };
-            },
-            .Message => blk: {
-                if (stream.bytes[stream.offset..].len < 12) return null;
-                const messageRecipientId = try stream.readU64(.little);
-                const length = try stream.readU32(.little);
-                const remaining = stream.bytes[stream.offset..].len;
-                if (remaining < length) return null;
-
-                break :blk .{
-                    .typ = typ,
-                    .senderId = senderId,
-                    .recipientId = messageRecipientId,
-                    .data = try stream.readBytes(remaining),
-                };
-            },
-            else => unreachable,
-        };
+        return DiscoveryPacket.read(data[0..messageLength]);
     }
 
     fn encryptBlocks(ctx: *const AesEncryptCtx(Aes256), data: []u8) void {
