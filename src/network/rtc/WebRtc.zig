@@ -212,6 +212,7 @@ pub const WebRtc = struct {
         try self.io.randomSecure(&entropy);
 
         var txBatch: TxBatch = .{ .rtc = self };
+        defer txBatch.deinit();
         var peerId: PeerId = 0;
         var answer: []const u8 = &.{};
 
@@ -266,6 +267,7 @@ pub const WebRtc = struct {
 
     pub fn acceptAnswer(self: *WebRtc, peerId: PeerId, answerSdp: []const u8) !void {
         var txBatch: TxBatch = .{ .rtc = self };
+        defer txBatch.deinit();
 
         {
             self.mutex.lockUncancelable(self.io);
@@ -284,6 +286,7 @@ pub const WebRtc = struct {
 
     pub fn addRemoteCandidate(self: *WebRtc, peerId: PeerId, candidateLine: []const u8) !void {
         var txBatch: TxBatch = .{ .rtc = self };
+        defer txBatch.deinit();
 
         {
             self.mutex.lockUncancelable(self.io);
@@ -299,6 +302,7 @@ pub const WebRtc = struct {
 
     pub fn openDataChannel(self: *WebRtc, peerId: PeerId, config: DataChannelConfig) !u16 {
         var txBatch: TxBatch = .{ .rtc = self };
+        defer txBatch.deinit();
         var streamId: u16 = 0;
 
         {
@@ -321,6 +325,7 @@ pub const WebRtc = struct {
         isBinary: bool,
     ) !void {
         var txBatch: TxBatch = .{ .rtc = self };
+        defer txBatch.deinit();
 
         {
             self.mutex.lockUncancelable(self.io);
@@ -341,6 +346,7 @@ pub const WebRtc = struct {
         isBinary: bool,
     ) !usize {
         var txBatch: TxBatch = .{ .rtc = self };
+        defer txBatch.deinit();
         defer txBatch.flush();
 
         self.mutex.lockUncancelable(self.io);
@@ -352,6 +358,7 @@ pub const WebRtc = struct {
 
     pub fn closePeer(self: *WebRtc, peerId: PeerId) void {
         var txBatch: TxBatch = .{ .rtc = self };
+        defer txBatch.deinit();
 
         {
             self.mutex.lockUncancelable(self.io);
@@ -367,9 +374,9 @@ pub const WebRtc = struct {
 
     pub fn closeAll(self: *WebRtc) void {
         var batch: TxBatch = .{ .rtc = self };
+        defer batch.deinit();
         var idx: usize = 0;
         while (true) : (idx += 1) {
-            batch.count = 0;
             const id, const cb, const ctx = blk: {
                 self.mutex.lockUncancelable(self.io);
                 defer self.mutex.unlock(self.io);
@@ -419,6 +426,7 @@ pub const WebRtc = struct {
         var recvBuf: [2048]u8 = undefined;
         var eventScratch: [65536]u8 = undefined;
         var txBatch: TxBatch = .{ .rtc = self };
+        defer txBatch.deinit();
 
         while (self.running.load(.acquire)) {
             const msg = self.socket.receive(self.io, &recvBuf) catch |err| {
@@ -437,11 +445,11 @@ pub const WebRtc = struct {
             if (!self.running.load(.acquire)) return;
             const now = self.nowNs();
             var txBatch: TxBatch = .{ .rtc = self };
+            defer txBatch.deinit();
             var eventScratch: [2048]u8 = undefined;
 
             var idx: usize = 0;
             while (true) : (idx += 1) {
-                txBatch.count = 0;
                 var batch: EventBatch = .{
                     .allocator = self.allocator,
                     .inlineBuf = &eventScratch,
@@ -498,7 +506,6 @@ pub const WebRtc = struct {
     ) void {
         if (datagram.len == 0) return;
 
-        txBatch.count = 0;
         var batch: EventBatch = .{
             .allocator = self.allocator,
             .datagram = datagram,

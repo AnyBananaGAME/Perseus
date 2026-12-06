@@ -29,7 +29,7 @@ const maxCwnd: usize = maxInFlightBytes;
 const initialRtoNs: i96 = 300 * std.time.ns_per_ms;
 const minRtoNs: i96 = 100 * std.time.ns_per_ms;
 const maxRtoNs: i96 = 5 * std.time.ns_per_s;
-const delayedSackNs: i96 = 40 * std.time.ns_per_ms;
+const delayedSackNs: i96 = 10 * std.time.ns_per_ms;
 const heartbeatIntervalNs: i96 = 10 * std.time.ns_per_s;
 const maxConsecutiveRetransmits: u8 = 10;
 
@@ -410,7 +410,7 @@ pub const Sctp = struct {
                     const data = try chunk.parseData();
                     receivedData = true;
                     const gap = self.handleDataChunk(data, onMessage, msgCtx);
-                    if (gap) needImmediateSack = true;
+                    if (gap or data.immediateAck()) needImmediateSack = true;
                 },
                 .Sack => {
                     if (self.state != .Established or packet.verificationTag != self.localTag) continue;

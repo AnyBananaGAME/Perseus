@@ -19,6 +19,10 @@ pub const DataChunk = struct {
     ppid: u32,
     payload: []const u8,
 
+    pub inline fn immediateAck(self: DataChunk) bool {
+        return (self.flags & 0x08) != 0;
+    }
+
     pub inline fn unordered(self: DataChunk) bool {
         return (self.flags & 0x04) != 0;
     }
